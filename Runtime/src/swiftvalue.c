@@ -1564,6 +1564,12 @@ static void witness_setup_locked(void)
             uint64_t pc = (uint64_t)(uintptr_t)((void *const *)vwt(types[k]))[slots[i]];
             if (native_function(pc)) witness_add_locked(pc,slots[i],&lo,&hi);
         }
+    /* A generic guest enum can delegate its tags straight to String's
+     * witnesses, with more than one empty case (including outer nils). */
+    for (unsigned slot = 6; slot <= 7; ++slot) {
+        uint64_t pc = (uint64_t)(uintptr_t)vwt(string_type)->fn[slot];
+        if (native_function(pc)) witness_add_locked(pc,slot,&lo,&hi);
+    }
     /* The runtime's array operations (Array.cpp), which guest code calls
      * from inlined Array code: each element through its type's witnesses. */
     for (unsigned k = 0; k < sizeof array_ops / sizeof *array_ops; ++k) {
@@ -2585,6 +2591,39 @@ static bool witness_array(hao_thread *t, uint64_t pc, unsigned slot, const void 
     return true;
 }
 
+/* A guest-compiled single-payload enum can use String for its own empty
+ * case and delegate later tags (an enclosing Optional) to the same witness.
+ * Inlined arm64 readers expect index k, while x86_64 writes 2*k. Only
+ * translate that inactive word. Never change a borrowed source, a live
+ * String, or a value left in native code's ownership. */
+static bool string_single_payload(hao_thread *t, unsigned slot, const void *type, uint64_t pc)
+{
+    hao_cpu *c = &t->cpu;
+    unsigned count = (unsigned)c->x[slot == 6 ? 1 : 2];
+    if (count < 2 || count > 0x7fffffff || type != HAO_DLSYM("$sSSN") ||
+        vwt(type)->size != 16 || vwt(type)->extra != 0x7fffffff) return false;
+    unsigned char *value = (unsigned char *)(uintptr_t)c->x[0];
+    if (slot == 7) {
+        unsigned tag = (unsigned)c->x[1];
+        if (tag < 2 || tag > count) return false;
+        typedef void SWIFT store_fn(void *, unsigned, unsigned, const void *);
+        ((store_fn *)(uintptr_t)pc)(value,tag,count,type);
+        uint64_t word, index = tag - 1;
+        memcpy(&word,value + 8,8);
+        if (word == index * 2) memcpy(value + 8,&index,8);
+    } else {
+        uint64_t word;
+        memcpy(&word,value + 8,8);
+        if (!word || word >= count) return false;
+        _Alignas(16) uint64_t scratch[2] = {0, word * 2};
+        typedef unsigned SWIFT get_fn(const void *, unsigned, const void *);
+        c->x[0] = ((get_fn *)(uintptr_t)pc)(scratch,count,type);
+    }
+    t->native_calls++;
+    c->pc = c->x[30];
+    return true;
+}
+
 bool hao_swift_witness_native(hao_thread *t, uint64_t pc)
 {
     hao_cpu *c = &t->cpu;
@@ -2607,7 +2646,7 @@ bool hao_swift_witness_native(hao_thread *t, uint64_t pc)
         const void *walked = type;
         if (slot == 6 || slot == 7) {
             optional_accessor *opt = __atomic_load_n(&optional_metadata,__ATOMIC_ACQUIRE);
-            if (c->x[slot == 6 ? 1 : 2] != 1) return false;
+            if (c->x[slot == 6 ? 1 : 2] != 1) return string_single_payload(t,slot,type,pc);
             walked = opt ? opt(0,type).metadata : NULL;
             if (!walked) { decline(type,"Optional metadata unavailable",NULL,NULL,type,c->x[30],pc); return false; }
         }

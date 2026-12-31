@@ -37,14 +37,16 @@ int main(int argc, char **argv) {
         if (!helpers || ![helpers isEqual:[receipt dictionaryWithValuesForKeys:helpers.allKeys]])
             return refuse(@"轉譯引擎或支援程式已被改動，請重新安裝。");
         NSDictionary *env = guestEnvironment();
-        char **args = calloc(argc + 4, sizeof(char *));
+        char **args = calloc(argc + 5, sizeof(char *));
         char **vars = calloc(env.count + 1, sizeof(char *));
         if (!args || !vars) return EX_OSERR;
         args[0] = (char *)engine.fileSystemRepresentation;
         args[1] = (char *)[actual[@"Mode"] UTF8String];
-        args[2] = "--";
-        args[3] = (char *)t.binary.fileSystemRepresentation;
-        for (int i = 1; i < argc; i++) args[3+i] = argv[i];
+        int next = 2;
+        if ([receipt[@"NoKeychainUI"] isEqual:@YES]) args[next++] = "--no-keychain-ui";
+        args[next++] = "--";
+        args[next++] = (char *)t.binary.fileSystemRepresentation;
+        for (int i = 1; i < argc; i++) args[next++] = argv[i];
         NSUInteger i = 0;
         NSMutableArray *storage = [NSMutableArray array];
         for (NSString *key in env) {

@@ -2,7 +2,7 @@
 
 在 Intel 版 macOS 26 上安裝及執行符合條件的 ARM64 Mac 應用程式。安裝後，直接在 Finder 雙擊應用程式。每份相容版都包含自己的 HAO 轉譯引擎，毋須開啟選單或選擇執行模式。
 
-**目前是實驗版。** 這部 Mac 上已安裝 Gemini，測試到原程式的登入視窗。登入、對話及重新登入仍待使用者驗收。[查看這次實測](Documentation/Validation.md)。
+**目前是實驗版。** 在這部 Intel Mac 已驗證 Gemini 能恢復現有 Google 帳戶登入，並在臨時對話完成兩輪問答。尚未驗證登出後重新授權或其他帳戶的首次登入。[查看這次實測](Documentation/Validation.md)。
 
 ## 日常使用
 
@@ -44,12 +44,18 @@
 
 ```sh
 ./build/bin/armbridge inspect "$HOME/Downloads/Gemini.dmg"
-./build/bin/armbridge install "$HOME/Downloads/Gemini.dmg"
+./build/bin/armbridge install "$HOME/Downloads/Gemini.dmg" --no-keychain-ui
 ./build/bin/armbridge install 'gui2/ARM64 Demo.app' --destination "$PWD/build/Local Apps"
 'build/Local Apps/ARM64 Demo.app/Contents/MacOS/ArmBridgeHost' --probe
 ```
 
 如背景安裝後沒有產生 App，可用上面的 `install` 指令重試，終端機會顯示拒絕原因。同名的其他 App 不會被取代。重新安裝已驗證且相同的版本會回報 `current`。
+
+### 鑰匙圈互動
+
+這部 Mac 的 Gemini 已啟用 `--no-keychain-ui`。這個選項隨每個相容版儲存，在啟動 ARM 程式碼前，要求 macOS 在這個程序內停止顯示傳統鑰匙圈互動視窗。相容版內由 ArmBridge 建立的直接輔助程式也會套用。安裝或啟動時如果不能確認設定生效，便會停止。它不會替程式授權，也不會變更鑰匙圈項目或系統設定。需要互動才能取得的資料可能無法使用。Google 自己的帳戶登入及系統其他授權視窗仍可出現。
+
+同一來源的更新會保留此選擇。新安裝的其他 App 預設維持正常互動。如果要恢復指定 App 的預設行為，可在手動安裝時改用 `--default-keychain-ui`。自動安裝服務不能改變選擇。這項設定不適用於 App 自行啟動的外部程序和 XPC 服務。詳見 [Apple 的 macOS 鑰匙圈說明](https://developer.apple.com/documentation/technotes/tn3137-on-mac-keychains)。
 
 ### 停用與移除
 

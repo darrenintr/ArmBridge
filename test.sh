@@ -12,6 +12,12 @@ export CLANG_MODULE_CACHE_PATH="$scratch/modules"
 Tests/Inspect.sh
 Tests/Integration.sh
 Tests/Formats.sh
+Tests/NativePlugin.sh
+Tests/KeychainUI.sh
+Tests/WebView.sh
+Tests/ArrayStorage.sh
+Tests/GenericEnum.sh
+Tests/EnumTags.sh
 Tests/Strings.sh "$PWD/build/bin/hao" "$scratch"
 Tests/SwiftProbe.sh
 Tests/Watch.sh "$PWD/build/bin/armbridge-watch" "$scratch"

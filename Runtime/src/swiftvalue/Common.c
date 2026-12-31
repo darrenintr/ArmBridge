@@ -843,7 +843,10 @@ static bool resilient_string_enum(const void *type,const char *desc)
 {
     unsigned payloads = u32(desc + 20), empties = u32(desc + 24);
     const char *fields = relative(desc + 16);
-    if (payloads != 1 || !empties || empties > 63 || !fields ||
+    /* field_type resolves without a substitution vector. A dependent
+     * member such as T.Element can abort the Swift demangler in that
+     * context. Leave generic enums to the metadata-aware enum walker. */
+    if (payloads != 1 || !empties || empties > 63 || !fields || !no_generic_context(desc) ||
         u32(fields + 8) != (12u << 16 | 2) || u32(fields + 12) != 1 + empties ||
         !string_payload(field_type(fields + 16,desc),NULL,0)) return false;
     for (unsigned i = 1; i <= empties; ++i)

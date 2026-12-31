@@ -62,6 +62,13 @@ static NSError *signAndCheck(NSURL *bundle) {
 
 static NSError *assemble(NSURL *wrapper, Target *source, NSURL *tools, NSDictionary *receipt);
 
+static NSError *preflight(NSURL *tools, Target *t, NSDictionary *guest, NSDictionary *receipt) {
+    NSMutableArray *args = [NSMutableArray arrayWithObject:guest[@"Mode"]];
+    if ([receipt[@"NoKeychainUI"] isEqual:@YES]) [args addObject:@"--no-keychain-ui"];
+    [args addObjectsFromArray:@[@"--check-only", @"--", t.binary.path]];
+    return process(child(tools, @"hao").path, args, NO);
+}
+
 // Only direct helper apps signed by the same developer qualify. Work on
 // isolated copies so public inspection still rejects arbitrary nested input.
 // Do not recursively adapt grandchildren, XPC services or app extensions.
@@ -87,7 +94,7 @@ static NSError *prepareHelpers(NSURL *wrapper, NSURL *payload, NSURL *tools, NSD
             NSError *issue = nil;
             NSDictionary *guest = admit(t, [parent[@"Downloaded"] boolValue], &issue);
             if (guest && [guest[@"Team"] isEqual:parent[@"Team"]] &&
-                !process(child(tools, @"hao").path, @[guest[@"Mode"], @"--check-only", @"--", t.binary.path], NO)) {
+                !preflight(tools, t, guest, receipt)) {
                 NSMutableDictionary *nested = [receipt mutableCopy];
                 [nested addEntriesFromDictionary:@{@"Embedded":@YES, @"Payload":helper.lastPathComponent, @"Guest":guest}];
                 NSURL *target = child(child(wrapper, @"Contents/Helpers/ArmBridgeApps"), helper.lastPathComponent);
@@ -155,7 +162,7 @@ static BOOL sameOwner(NSDictionary *old, NSDictionary *guest) {
     return [old[@"ID"] isEqual:guest[@"ID"]] && [old[@"Team"] isEqual:guest[@"Team"]];
 }
 
-static int installLocked(Target *source, NSURL *dest, NSURL *tools, NSDictionary *receipt, BOOL automatic) {
+static int installLocked(Target *source, NSURL *dest, NSURL *tools, NSMutableDictionary *receipt, BOOL automatic, NSNumber *keychainPolicy) {
     NSFileManager *fm = NSFileManager.defaultManager;
     NSURL *final = child(dest, source.url.lastPathComponent);
     struct stat st;
@@ -172,14 +179,18 @@ static int installLocked(Target *source, NSURL *dest, NSURL *tools, NSDictionary
             ![pl[@"CFBundleExecutable"] isEqual:@"ArmBridgeHost"] ||
             process(@"/usr/bin/codesign", @[@"--verify", @"--deep", @"--strict", final.path], YES))
             return fail(@"同名程式不是相符的 ArmBridge 安裝，已保留原檔。", EX_CANTCREAT);
+        // Retain the user's per-app choice across same-owner updates.
+        if (!keychainPolicy && [old[@"NoKeychainUI"] isEqual:@YES]) receipt[@"NoKeychainUI"] = @YES;
+        if (automatic && ![receipt[@"Guest"][@"Team"] length] &&
+            ![old[@"Guest"][@"CDHash"] isEqual:receipt[@"Guest"][@"CDHash"]])
+            return fail(@"無法確認本機簽署更新的發行者，請手動安裝。", EX_NOPERM);
         if ([old isEqual:receipt]) {
             report(@{@"status":@"current", @"app":final.path});
             return 0;
         }
-        if (automatic && ![receipt[@"Guest"][@"Team"] length] &&
-            ![old[@"Guest"][@"CDHash"] isEqual:receipt[@"Guest"][@"CDHash"]])
-            return fail(@"無法確認本機簽署更新的發行者，請手動安裝。", EX_NOPERM);
     }
+    if (preflight(tools, source, receipt[@"Guest"], receipt))
+        return fail(@"此 ARM 應用程式未通過轉譯引擎的相容性檢查。", EX_DATAERR);
     NSError *error = nil;
     NSURL *stage = child(dest, [@".armbridge-" stringByAppendingString:NSUUID.UUID.UUIDString]);
     if (![fm createDirectoryAtURL:stage withIntermediateDirectories:NO
@@ -204,7 +215,7 @@ static int installLocked(Target *source, NSURL *dest, NSURL *tools, NSDictionary
     return result;
 }
 
-static int install(Target *t, NSURL *dest, BOOL downloaded, BOOL automatic) {
+static int install(Target *t, NSURL *dest, BOOL downloaded, BOOL automatic, NSNumber *keychainPolicy) {
     if (t.native) { report(t.summary); return 0; }
     NSError *error = nil;
     NSDictionary *guest = admit(t, downloaded, &error);
@@ -213,10 +224,9 @@ static int install(Target *t, NSURL *dest, BOOL downloaded, BOOL automatic) {
     NSMutableDictionary *receipt = [engineIDs(tools) mutableCopy];
     NSString *host = codeID(child(tools, @"ArmBridgeHost"));
     if (!receipt || !host) return fail(@"安裝工具缺少已簽署的轉譯元件。", EX_CONFIG);
-    if (process(child(tools, @"hao").path, @[guest[@"Mode"], @"--check-only", @"--", t.binary.path], NO))
-        return fail(@"此 ARM 應用程式未通過轉譯引擎的相容性檢查。", EX_DATAERR);
     [receipt addEntriesFromDictionary:@{@"Version":@1, @"Guest":guest, @"Payload":t.url.lastPathComponent,
                                        @"Host":host, @"Layout":@2}];
+    if (keychainPolicy.boolValue) receipt[@"NoKeychainUI"] = @YES;
     dest = dest.URLByStandardizingPath;
     if (![standardURL(dest).path isEqual:dest.path] || [dest.pathComponents containsObject:@"Contents"] ||
         [dest.path isEqual:t.url.path] || [dest.path hasPrefix:[t.url.path stringByAppendingString:@"/"]] ||
@@ -228,7 +238,7 @@ static int install(Target *t, NSURL *dest, BOOL downloaded, BOOL automatic) {
     int fd = open(dest.fileSystemRepresentation, O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
     if (fd < 0) return fail(@"無法開啟安裝目錄。", EX_CANTCREAT);
     if (flock(fd, LOCK_EX|LOCK_NB)) { close(fd); return fail(@"另一個安裝仍在進行。", EX_TEMPFAIL); }
-    int status = installLocked(t, dest, tools, receipt, automatic);
+    int status = installLocked(t, dest, tools, receipt, automatic, keychainPolicy);
     close(fd);
     return status;
 }
@@ -238,23 +248,27 @@ int main(int argc, char **argv) {
     @autoreleasepool {
         NSArray<NSString *> *args = NSProcessInfo.processInfo.arguments;
         if (argc < 3 || !([args[1] isEqual:@"inspect"] || [args[1] isEqual:@"install"])) {
-            fprintf(stderr, "armbridge inspect APP|DMG\narmbridge install APP|DMG [--destination DIR] [--automatic]\n");
+            fprintf(stderr, "armbridge inspect APP|DMG\narmbridge install APP|DMG [--destination DIR] [--automatic] [--no-keychain-ui|--default-keychain-ui]\n");
             return EX_USAGE;
         }
         BOOL inspect = [args[1] isEqual:@"inspect"], automatic = NO;
+        NSNumber *keychainPolicy = nil;
         NSString *path = @"~/Applications/ArmBridge";
         for (int i = 3; i < argc; i++) {
             if ([args[i] isEqual:@"--destination"] && i+1 < argc) path = args[++i];
             else if ([args[i] isEqual:@"--automatic"]) automatic = YES;
+            else if (!inspect && !keychainPolicy && [args[i] isEqual:@"--no-keychain-ui"]) keychainPolicy = @YES;
+            else if (!inspect && !keychainPolicy && [args[i] isEqual:@"--default-keychain-ui"]) keychainPolicy = @NO;
             else return fail(@"參數無效。", EX_USAGE);
         }
+        if (automatic && keychainPolicy) return fail(@"自動安裝不能更改鑰匙圈互動設定。", EX_USAGE);
         NSURL *source = [NSURL fileURLWithPath:args[2].stringByExpandingTildeInPath];
         NSURL *dest = [NSURL fileURLWithPath:path.stringByExpandingTildeInPath isDirectory:YES];
         int (^visit)(NSURL *, BOOL) = ^int(NSURL *app, BOOL quarantine) {
             Target *t = [[Target alloc] initWithURL:app];
             if (inspect) { report(t.summary); return t.valid ? 0 : EX_DATAERR; }
             if (!t.valid) return fail(t.message, automatic ? EX_TEMPFAIL : EX_DATAERR);
-            return install(t, dest, quarantine, automatic);
+            return install(t, dest, quarantine, automatic, keychainPolicy);
         };
         if ([source.pathExtension.lowercaseString isEqual:@"dmg"]) {
             NSError *error = nil;

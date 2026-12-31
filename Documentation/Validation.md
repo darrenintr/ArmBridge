@@ -1,6 +1,6 @@
 # ArmBridge 本機驗證紀錄
 
-測試於 2026 年 12 月 31 日在 Intel x86_64、macOS 26.7.4（25G429）進行。這個版本可重現一般 ARM 安裝和啟動流程。Gemini 的驗收範圍止於登入視窗。
+測試於 2026 年 12 月 31 日在 Intel x86_64、macOS 26.7.4（25G429）進行。這次以使用者提供的安裝包和本機原有登入狀態測試。Gemini 已能恢復登入並進行文字對話。
 
 ## Gemini 實測
 
@@ -14,15 +14,22 @@
 | 登入前 | LaunchServices 背景開啟連結成功。Gemini 記錄 `applicationDidFinishLaunching`、`login_window_shown`、`Application started.`、`postLaunch` |
 | 輔助程式 | 修正前啟動回報 NSCocoaErrorDomain 3584。修正後由主程式透過 NSWorkspace 啟動已安裝的 GeminiAppLauncher，兩個 ARM 執行檔各有獨立的 Intel 轉譯程序 |
 
-第一次監測用程序路徑辨識生命週期。啟動入口執行 exec 時路徑短暫變化，導致一次誤報。隨後核對相同 PID 37510、實際執行路徑、WindowServer 的「登入 Gemini」視窗及輔助程序 PID 37586，持續追蹤同一次啟動。第 28 至 187 秒的 11 次取樣都確認登入視窗和輔助程式存在。第 192 秒由監測器主動終止，並結束測試輔助程式。詳見[本機測試輸出](TestResults.txt)。
+## 解鎖後的登入與對話
+
+第一次在鎖定畫面下只驗證到登入視窗持續存在 192 秒。解鎖後，這部 Mac 曾在多次開啟時詢問轉譯程序存取鑰匙圈的權限。已針對 Gemini 的相容版及其直接輔助程式啟用 `--no-keychain-ui`。轉譯器會先設定並讀回互動旗標，系統仍決定每項存取請求是否獲准。不會修改存取控制清單、輸入密碼或代替使用者完成 Google 驗證。
+
+- 已修正載入系統簽章解析器時重複進入驗證的問題，以及 Swift 陣列、泛型列舉和字串空值的轉換錯誤。修正均位於通用相容層。
+- 使用更新後的引擎執行已安裝的 ARM 原件，Gemini 自行從 `needsCookieExchange` 進入 `signedIn`，顯示「新對話」。在選用的螢幕內容推論提示選了「暫時不要」。
+- 在「臨時對話」測試 `23 × 17`，讀到回覆 `391`。追問把上個答案加 8，讀到 `399`。兩次操作都在同一視窗完成。只使用無個人資料的算術題。Gemini 畫面說明臨時對話不會列入近期對話，基於安全理由仍可能保留約兩個月。
+- 從 DMG 更新正式安裝的相容版後，經 LaunchServices 兩次開啟 `~/Applications/ArmBridge/Gemini.app`。第一次自動更新登入狀態並在臨時對話答對 `314 + 159 = 473`。嘗試使用結束快捷鍵後主程式仍在，測試工具以終止訊號結束這次測試的主程式及輔助程式。第二次由新程序恢復 `signedIn`，畫面有新對話、可編輯的提問欄及模型選單。兩次均未偵測到新的 SecurityAgent 程序，也沒有要求使用者輸入密碼。這只涵蓋本機當時的帳戶及鑰匙圈狀態。
+- [本機測試輸出](TestResults.txt) 記錄獨立測試、安裝與啟動結果，未包含帳戶識別資料、既有對話或登入回呼網址。
 
 ## 尚未通過的驗收
 
-- 裝置測試期間回報螢幕已鎖定。登入狀態停在 `waitingForKeychain`。獨立測試環境的兩次查詢回報 `-25300`，只表示查無相符項目，無法據此判斷使用者解鎖後的登入結果。
-- 這部 Mac 既有的 GeminiCallbackForwarder.app 仍是 `googlegemini` 與 `comgooglegemini` 的預設處理程式。測試只查詢了處理程式，沒有發送登入回呼、切換預設值、讀取帳密或登入帳戶。
-- 請在解鎖後開啟相容版 Gemini。確認畫面可由載入轉到登入、Google 登入能返回 App、可以收發訊息，最後結束並重開驗證登入狀態。如持續載入，請記下發生時間及畫面文字，毋須提供回呼 URL、驗證碼或帳戶資料。
-- 本機簽署的 Intel 程序沒有 Google 的鑰匙圈群組權限。關於群組與簽署身分的關係，參見 [Apple 的 Keychain 說明](https://developer.apple.com/forums/thread/114456)。不會替第三方 App 偽造權限。
-- 本機 Swift 執行環境仍缺少三個 Float16 相關匯入。Foundation.Data 及部分 SwiftUI 型別有未確認的表示方式。登入後對話、麥克風、圖像、更新、XPC、Finder 外掛、Widgets 和 GPU 加速均未獲完整驗證。
+- 現有登入狀態能自動恢復，因此沒有將使用者登出。首次登入、登出再登入、切換 Google 帳戶及憑證失效後的重新授權尚未驗證。
+- 這部 Mac 的 `googlegemini` 和 `comgooglegemini` 預設處理程式仍是 GeminiCallbackForwarder.app。若日後需要瀏覽器重新授權，回呼能否正確返回仍待確認。本次沒有切換預設值或傳送測試回呼。
+- 本機簽署的 Intel 程序沒有 Google 的鑰匙圈群組權限。相容層不會偽造這類權限。參見 [Apple 的 Keychain 說明](https://developer.apple.com/documentation/technotes/tn3137-on-mac-keychains)。
+- 本機 Swift 執行環境仍缺少三個 Float16 相關匯入。Foundation.Data 及部分 SwiftUI 型別尚未完整驗證。語音、圖片、更新器、XPC、Finder 外掛、Widgets 和 GPU 加速都不在文字對話的測試範圍內。
 
 ## 通用回歸測試
 
@@ -33,6 +40,9 @@
 | 架構 | ARM64、x86_64、Universal、FAT64，以及異常 Mach-O、錯誤平台、過高最低版本與不安全路徑 |
 | 安裝 | 直接安裝、唯讀 DMG、跨來源重裝、同名保護、多 App 映像拒絕、重簽或改動原件後拒絕啟動 |
 | Objective-C | 原 gui2 程式透過 AppKit、Foundation 測得 91 及正確 bundle ID。NSMutableString 可變參數格式修正前失敗，修正後字元、整數、浮點、物件與跨暫存器參數通過 |
+| 鑰匙圈 | 獨立 ARM 測試只查詢互動旗標。主執行緒和背景佇列均受設定控制。另驗證同版重裝、版本升級、拒絕自動改選、手動恢復及反向測試 |
+| 系統框架 | 有效與錯誤的簽章要求字串、暫存 WebKit 網頁 DOM 和完成回呼 |
+| Swift 記憶體 | 可選元組陣列的配置與釋放、具有關聯型別的泛型列舉、跨編譯單元的字串列舉及巢狀空值 |
 | C++ | std::string、ostringstream、stringstream 寫入及讀回 |
 | Swift | 原始 bundle 身分、網址解碼、UTC 時間、SwiftUI 版面尺寸、Binding 與顏色 |
 | 自動化 | 複製完成判定、更名、重試、更新、忽略目錄外 DMG、服務啟用與停用。實機曾停用服務，已安裝的 Demo 仍能通過測試，之後已重新啟用 |

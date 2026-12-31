@@ -45,3 +45,54 @@ T+ 171 PID 37510 helper_running True login_window True
 T+ 187 PID 37510 helper_running True login_window True
 Monitor ended test at 192 sec
 Stopped auxiliary test process
+
+2026-12-31 evening, Intel macOS 26.7.4 (25G429), clean source build
+PASS: direct installation, idempotent reinstall, intact payload, and headless probe
+PASS: DMG installation, idempotence across sources, symlink filtering, and ambiguity rejection
+PASS: same-name app and destination symlinks preserved
+PASS: preflight without execution and rejection of substituted runtime library
+PASS: modified and re-signed payloads refused
+PASS: NSMutableString variadic character, number, object and spilled arguments
+PASS: Security requirement parser accepted, copied and rejected expected inputs
+PASS: Keychain interaction disabled on main thread and dispatch worker
+PASS: installed app policy, automatic no-op, retained policy after update, explicit reset and negative control
+PASS: ephemeral WebKit DOM and completion callback
+PASS: Swift array allocation, Optional tuples, copy-on-write and final release
+PASS: generic enum with an associated-type payload was declined
+PASS: generic String enum tags, nested Optional and live payloads
+PASS: std::string
+PASS: std::ostringstream
+PASS: std::stringstream output and readback
+PASS: Foundation bundle, URL query and UTC date
+PASS: SwiftUI layout, binding and color
+PASS: baseline, settled copies, rename, retry, updates, and direct inbox-only disk image detection
+PASS: all local tests
+
+Independent failure reproductions and fixes
+Generic associated type classifier before fix: Expected a metadata pack but got metadata (exit 134).
+After fix: rejected the generic fast path, scalar Optional positive control passed.
+Separate generic and specialized compilation units before fix: String enum nil word 2, ARM expected 1.
+After fix: 1 for nil and 2 for outer nil. Empty, short and heap String values passed.
+The Swift walker still reports some uncertified nested Optional layouts. The fixture checks the actual results.
+
+Unmodified ARM payload and installed Intel wrapper
+Identifier=com.google.GeminiMacOS
+CDHash=f4e745d6212bdd9cec5297dd15831ec4cbf658b7
+TeamIdentifier=EQHXZ8M8AV
+PASS: updated wrapper, original guest and helper runtime verified
+PASS: Keychain interaction disabled on main thread and dispatch worker
+PASS: Keychain interaction disabled on main thread and dispatch worker
+Both main and direct helper receipts have ArmBridge.NoKeychainUI=true.
+Main and helper hao + all three runtime libraries match the tested copies.
+Clean-build hao and libhao.dylib match the deployed binaries.
+ArmBridgeHost __text matches both bundle entry points. Outer bundle signatures are local.
+Automatic discovery is running and its bin directory matches the tested version.
+
+Observed UI, temporary conversations only
+Engine test PID 7735: signedIn, 23 x 17 -> 391, previous answer + 8 -> 399.
+Installed launch PID 12410, helper 12978: refreshingAccessToken -> needsCookieExchange -> signedIn.
+Temporary chat, 314 + 159 -> 473 and Copy Response was available.
+No new SecurityAgent observed. The test harness ended both processes with SIGTERM after 121 s.
+Installed relaunch PID 15411, helper 15804: needsCookieExchange -> signedIn.
+New chat window, editable prompt and model selector were present without a sign-in dialog.
+No new SecurityAgent observed. Left the application open.

@@ -34,7 +34,7 @@
 
 static void usage(void)
 {
-    fprintf(stderr, "usage: hao [-v|-vv] [--interp] [--stats] [--allow-unsigned] [--arm-app|--hosted-app] [--check-only] [--] PROGRAM [ARGS...]\n"
+    fprintf(stderr, "usage: hao [-v|-vv] [--interp] [--stats] [--allow-unsigned] [--arm-app|--hosted-app] [--check-only] [--no-keychain-ui] [--] PROGRAM [ARGS...]\n"
                     "       hao --aot [--check | --mapped-input] [--cache DIR] [--cpu=baseline|host|HEX] [--] [FILE|FOLDER...] | hao --aot --auto\n"
                     "       hao --defs-check [--no-owner-check] FILE | hao --defs-formats\n"
                     "(internal: use `hao run` / `hao aot`)\n");
@@ -896,6 +896,23 @@ static bool cli_app_injected(char **envp)
  * guest's signature on that descriptor (guest_sig.c) and loads the image
  * from it. Stage 1 checks nothing.
  */
+/* A translated application may ask macOS never to display legacy
+ * keychain interaction dialogs on its behalf. This only removes permission
+ * to interact: Security still checks every request and returns the actual
+ * status, including errSecInteractionNotAllowed. No ACL or item is changed.
+ * Apply after exec, before the loader can run a guest initializer. */
+static bool noninteractive_keychain(void)
+{
+    void *framework = dlopen("/System/Library/Frameworks/Security.framework/Security",
+                             RTLD_NOW | RTLD_LOCAL);
+    if (!framework) return false;
+    int32_t (*set_ui)(uint8_t) = dlsym(framework, "SecKeychainSetUserInteractionAllowed");
+    int32_t (*get_ui)(uint8_t *) = dlsym(framework, "SecKeychainGetUserInteractionAllowed");
+    uint8_t allowed = 1;
+    // Keep the framework loaded for this process's lifetime.
+    return set_ui && get_ui && set_ui(0) == 0 && get_ui(&allowed) == 0 && !allowed;
+}
+
 /* Capability, not authority: an older runtime's argument parser cannot
  * consume the identity library's early routed-argument snapshot. */
 const int hao_cli_routed_start_version = 1;
@@ -942,7 +959,7 @@ int hao_cli_main(int argc, char **argv, char **envp)
          * (trust.c). HaoExec's "#! /usr/libexec/hao --" line makes the
          * routed file argv[i] after "--", so a file named like an option is
          * still the program. */
-        static const char letters[] = "vVisuahp";
+        static const char letters[] = "vVisuahpk";
         bool on[sizeof letters - 1] = {false};
         int i = 1;
         for (; i < argc && argv[i][0] == '-'; i++) {
@@ -954,10 +971,11 @@ int hao_cli_main(int argc, char **argv, char **envp)
             else if (!strcmp(argv[i], "--arm-app")) on[5] = true;
             else if (!strcmp(argv[i], "--hosted-app")) on[5] = on[6] = true;
             else if (!strcmp(argv[i], "--check-only")) on[7] = true;
+            else if (!strcmp(argv[i], "--no-keychain-ui")) on[8] = true;
             else if (!strcmp(argv[i], "--")) { i++; break; }
             else usage();
         }
-        if (i >= argc) usage();
+        if (i >= argc || (on[8] && !on[5])) usage();
         if (on[5] && cli_app_injected(*_NSGetEnviron()))
             return refuse(argv[i], "--arm-app does not support DYLD environment overrides");
         char flags[sizeof letters] = "";
@@ -979,6 +997,7 @@ int hao_cli_main(int argc, char **argv, char **envp)
     /* The extra handoff letter requests representation only. Eligibility
      * is checked below on the snapshot, regardless of the caller of stage 2. */
     const char *cli_flags = routed ? NULL : getenv("HAO_EXEC_FLAGS");
+    bool no_keychain_ui = cli_flags && strchr(cli_flags, 'k');
     bool check_only = cli_flags && strchr(cli_flags, 'p');
     bool hosted = cli_flags && strchr(cli_flags, 'h');
     bool arm_app = hosted || (cli_flags && strchr(cli_flags, 'a'));
@@ -1012,6 +1031,10 @@ int hao_cli_main(int argc, char **argv, char **envp)
          arm_app ? hao_guest_sig_enforce_app(fd, guest_path) : hao_guest_sig_enforce(fd, guest_path)) != 0) {
         close(fd);
         return 126;
+    }
+    if (no_keychain_ui && (!arm_app || !noninteractive_keychain())) {
+        close(fd);
+        return refuse(guest_path, "unable to apply noninteractive keychain policy");
     }
     // Installation preflight ends before the loader or any guest code runs.
     if (check_only) { close(fd); return 0; }

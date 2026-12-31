@@ -5884,6 +5884,20 @@ static void *native_bundle_open2(const char *path, int flags, const void *ra, ch
         if (dladdr(ra, &site) && site.dli_fname &&
             !strcmp(site.dli_fname, "/usr/lib/libobjc.A.dylib")) return NULL;
     }
+    /* Native CoreFoundation loads Security's own universal requirement
+     * parser under a dispatch_once lock. Translating that parser would
+     * recursively enter requirement evaluation during image admission.
+     * Leave the OS-owned plug-in to dyld and its normal code validation.
+     * Never change which slice is selected for a guest library. */
+    if (!caller && path && path[0] == '/' && strstr(path, "/csparser.bundle/")) {
+        static const char parser[] = "/System/Library/Frameworks/Security.framework/Versions/A/"
+                                     "PlugIns/csparser.bundle/Contents/MacOS/csparser";
+        Dl_info site = {0};
+        char real[PATH_MAX];
+        if (dladdr(ra, &site) && site.dli_fname &&
+            !strcmp(site.dli_fname, "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation") &&
+            realpath(path, real) && !strcmp(real, parser)) return NULL;
+    }
     if (hao_app_domain_root[0] && path && path[0] != '/' && path[0] != '@' && strchr(path, '/')) {
         const char *refused;
         if (!hao_dep_path_allowed(path, false, caller == hao_main_image, guest_dependency_tier(), &refused)) {

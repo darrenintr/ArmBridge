@@ -1664,11 +1664,29 @@ static void trap_storage(hao_thread *t, uint64_t arg)
     hao_swift_storage_made((void *)(uintptr_t)t->cpu.x[0]);   /* the box, or the array's storage */
 }
 
+/* Optimized Array(repeating:count:) and ContiguousArray can call a
+ * static allocation method instead of calling swift_allocObject in guest
+ * code. The native method creates storage, then guest code initializes it.
+ * In all four swiftcc signatures the first result is the storage reference
+ * (x0). In the pair-returning cases x1 is the element pointer. Use the
+ * actual allocation's metadata, not an inferred generic register. */
+static void *array_factory[4];
+static void trap_array_factory(hao_thread *t, uint64_t index)
+{
+    t->native_calls++;
+    hao_native_invoke((uint64_t)(uintptr_t)array_factory[index], &t->cpu, 16);
+    hao_swift_storage_made((void *)(uintptr_t)t->cpu.x[0]);
+}
+
 static const struct { const char *name; void **fn; hao_trap_fn trap; uint64_t arg; } swiftrt_traps[] = {
     {"_swift_continuation_init", &nat_continuation_init, trap_continuation_init, 0},
     {"_swift_task_create", &nat_task_create, trap_task_entry, 0},
     {"_swift_asyncLet_begin", &nat_asynclet_begin, trap_task_entry, 1},
     {"_swift_allocBox", &nat_alloc_box, trap_storage, 0},
+    {"_$sSa22_allocateUninitializedySayxG_SpyxGtSiFZ", &array_factory[0], trap_array_factory, 0},
+    {"_$sSa28_allocateBufferUninitialized15minimumCapacitys06_ArrayB0VyxGSi_tFZ", &array_factory[1], trap_array_factory, 1},
+    {"_$ss15ContiguousArrayV22_allocateUninitializedyAByxG_SpyxGtSiFZ", &array_factory[2], trap_array_factory, 2},
+    {"_$ss15ContiguousArrayV28_allocateBufferUninitialized15minimumCapacitys01_abD0VyxGSi_tFZ", &array_factory[3], trap_array_factory, 3},
     {"_$ss27_allocateUninitializedArrayySayxG_BptBwlF", &nat_alloc_array, trap_storage, 1},
     {"_swift_getKeyPath", &nat_get_keypath, trap_get_keypath, 0},
     {"_swift_cvw_instantiateLayoutString", &nat_instantiate_ls[0], trap_instantiate_ls, 0},

@@ -24,6 +24,9 @@ for app in "$dir"/*.app; do
         codesign --verify --strict --deep "$original" &&
         codesign -dvvv "$original" 2>&1 | grep -Fx "CDHash=$expected" >/dev/null; then
         printf '簽章檢查通過    %s\n' "$app"
+        if [[ $(plutil -extract ArmBridge.NoKeychainUI raw -o - "$pl" 2>/dev/null || true) == true ]]; then
+            printf '                此相容版已停用傳統鑰匙圈互動視窗\n'
+        fi
     else
         printf '請檢查或重新安裝    %s\n' "$app" >&2
         rc=1
