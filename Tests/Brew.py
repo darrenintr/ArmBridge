@@ -121,6 +121,18 @@ class BrewTests(unittest.TestCase):
     def test_official_arm_cask(self):
         self.assert_arm_installed(explicit_cask=True)
 
+    def test_official_arm_zip(self):
+        self.cask["url"] = "https://example.org/Sample.zip?build=123"
+        archive = self.download.with_suffix(".zip")
+        self.download.rename(archive)
+        self.download = archive
+        self.config["download"] = str(archive)
+        self.assert_arm_installed(explicit_cask=True)
+
+    def test_archive_type_mismatch(self):
+        self.cask["url"] = "https://example.org/Sample.zip"
+        self.assert_rejected(expect_fetch=True)
+
     def test_unqualified_arm_cask(self):
         self.assert_arm_installed(explicit_cask=False)
 

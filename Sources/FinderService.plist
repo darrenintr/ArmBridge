@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>dev.local.ArmBridge.FinderService</string>
+<key>CFBundleName</key><string>ArmBridgeService</string>
+<key>CFBundleExecutable</key><string>ArmBridgeService</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>LSMinimumSystemVersion</key><string>26.0</string>
+<key>LSUIElement</key><true/>
+<key>NSServices</key>
+<array><dict>
+<key>NSMenuItem</key><dict><key>default</key><string>使用 ArmBridge 安裝並開啟</string></dict>
+<key>NSMessage</key><string>armBridgeOpen</string>
+<key>NSPortName</key><string>ArmBridgeService</string>
+<key>NSRequiredContext</key><dict><key>NSApplicationIdentifier</key><string>com.apple.finder</string></dict>
+<key>NSSendTypes</key><array><string>public.file-url</string></array>
+</dict></array>
+</dict></plist>

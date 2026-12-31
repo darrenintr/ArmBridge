@@ -157,7 +157,7 @@ typedef struct hao_plan {
                                        * of enumabi_gen.inc, bridge.c enum_fn_regs): bits 0-7
                                        * arguments x0-x7, HAO_SWIFT_ENUM_RESULT the result */
     uint8_t probes;                   /* HAO_PLAN_PROBE: calls that looked for an ObjC type */
-    uint8_t raw;                      /* a Swift runtime reference counting or exclusivity entry point (swiftcc.c
+    uint8_t raw;                      /* a verified C memory leaf or Swift reference counting/exclusivity entry (swiftcc.c
                                        * hao_swift_runtime_raw): C calling convention, integer arguments in x0-x5
                                        * and result in x0, nothing to convert; translated code calls it directly
                                        * (runtime.c hao_native_from_code) */

@@ -758,6 +758,26 @@ bool hao_swift_runtime_raw(const char *sym)
         if (!strcmp(sym, runtime_fixed[k])) return true;
     return false;
 }
+/* A synchronous static property getter has no user-supplied arguments.
+ * The metatype and possible generic metadata never contain a callback slot.
+ * Keep the Swift result and stack handling unchanged, and require both the
+ * final mangling operator and a successful demangle of a static getter. */
+bool hao_swift_static_getter(const char *sym)
+{
+    if (!sym || strncmp(sym, "_$s", 3)) return false;
+    size_t n = strlen(sym);
+    if (n < 8 || strcmp(sym + n - 3, "vgZ")) return false;
+    demangle_fn dm = demangler();
+    if (!dm) return false;
+    char buf[512];
+    char *d = demangle_full(dm, sym + 1, n - 1, buf, sizeof buf);
+    if (!d) return false;
+    bool ok = !strncmp(d, "static ", 7) && strstr(d, ".getter : ") != NULL &&
+              !strstr(d, " async") && !strstr(d, " throws");
+    demangled_free(d, buf);
+    return ok;
+}
+
 bool hao_swift_fixed_abi(const char *sym)
 {
     if (sym && (!strcmp(sym, "_swift_getFunctionReplacement") || !strcmp(sym, "_swift_getOrigOfReplaceable"))) return true;

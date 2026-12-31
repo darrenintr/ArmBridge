@@ -276,6 +276,7 @@ int hao_guest_sig_enforce(int fd, const char *path);
 /* Explicit untouched-app developer route: no identity or entitlement emulation. */
 int hao_guest_sig_enforce_app(int fd, const char *path);
 int hao_guest_sig_enforce_hosted(int fd, const char *path);
+int hao_guest_sig_enforce_cli(int fd, const char *path);
 /* A main executable whose verified signature s requires library validation:
  * the switches that add code or trust (HAO_CACHE, HAO_GUEST_ROOT,
  * HAO_IF_DIR, HAO_ASYNC_CONTRACT_LIBRARY, HAO_TRUST_LIST) are cleared, each
@@ -618,6 +619,9 @@ void hao_jit_stats(void);
  * (hao/cpufeat.h; hao_cpu_profile_parse); 0 or -1 (reported) */
 int hao_aot_generate_file_format(const char *path, bool verbose, const char *cache_dir, uint64_t cpu, bool mapped);
 int hao_aot_generate_file(const char *path, bool verbose, const char *cache_dir, uint64_t cpu);
+/* ArmBridge's installed-app path uses an additional ordinary-user cache. */
+extern bool hao_aot_app_enabled;
+int hao_aot_warm_app(const char *path);
 int hao_aot_check_file(const char *path, const char *cache_dir, bool print, uint64_t cpu);
 bool hao_aot_write_dir(char *out, size_t n);   /* the directory `hao --aot` with no --cache writes to; false: none */
 bool hao_aot_generation(uint8_t out[16]);
@@ -810,6 +814,7 @@ void hao_swiftmeta_async_args(hao_cpu *c);   /* async function records in x0-x7 
 bool hao_swift_async_param(const char *sym);   /* a Swift function with a parameter of async function type (swiftcc.c) */
 /* "_$s...": a type metadata accessor or a value witness, whose signature the metadata ABI fixes, or a `dynamic`
  * function prologue's runtime call (swiftcc.c) */
+bool hao_swift_static_getter(const char *sym);
 bool hao_swift_fixed_abi(const char *sym);
 bool hao_swift_runtime_raw(const char *sym);   /* swiftcc.c: see hao_plan.raw */
 bool hao_swift_async_param_demangled(const char *d);

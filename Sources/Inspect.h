@@ -461,7 +461,7 @@ static BOOL hasQuarantine(NSURL *url) {
     return statfs(path, &filesystem) != 0 || (filesystem.f_flags & MNT_QUARANTINE) != 0;
 }
 
-static NSError *checkForRun(Target *target) {
+static NSError *checkForRunPolicy(Target *target, BOOL forceAssessment, BOOL *assessed) {
     if (!target.valid) return problem(target.message ?: @"找不到要開啟的應用程式。");
     Target *current = [[Target alloc] initWithURL:target.url];
     if (![target matchesFilesOf:current]) return problem(@"應用程式在檢查後已變更，請重新選擇。");
@@ -479,6 +479,26 @@ static NSError *checkForRun(Target *target) {
         return problem(@"目前在 Apple Silicon 主機上，請直接使用 Finder 開啟 ARM 應用程式。");
     }
 
+    // Both operations may walk the same large bundle. Keep all validation,
+    // overlap the independent tasks, and reap spctl even if signing fails.
+    // Limit concurrent reads to small executables. For large images the two
+    // scans contend for I/O and have measured worse latency than sequential.
+    struct stat binaryInfo;
+    BOOL overlap = !lstat(target.binary.fileSystemRepresentation, &binaryInfo) &&
+                   binaryInfo.st_size <= 16 * 1024 * 1024;
+    NSTask *assessment = nil;
+    if (forceAssessment || hasQuarantine(target.url) || hasQuarantine(target.binary)) {
+        assessment = [NSTask new];
+        assessment.executableURL = [NSURL fileURLWithPath:@"/usr/sbin/spctl"];
+        assessment.arguments = @[@"--assess", @"--type", @"execute", target.url.path];
+        assessment.environment = guestEnvironment();
+        assessment.standardOutput = NSFileHandle.fileHandleWithNullDevice;
+        assessment.standardError = NSFileHandle.fileHandleWithNullDevice;
+        NSError *error = nil;
+        if (overlap && ![assessment launchAndReturnError:&error]) {
+            return problem([NSString stringWithFormat:@"無法執行 macOS 安全性評估。%@", error.localizedDescription ?: @""]);
+        }
+    }
     SecStaticCodeRef code = NULL;
     OSStatus status = SecStaticCodeCreateWithPath((__bridge CFURLRef)target.url, kSecCSDefaultFlags, &code);
     if (status == errSecSuccess) {
@@ -486,30 +506,29 @@ static NSError *checkForRun(Target *target) {
         status = SecStaticCodeCheckValidity(code, flags, NULL);
     }
     if (code) CFRelease(code);
+    if (assessment && overlap) [assessment waitUntilExit];
     if (status != errSecSuccess) {
         NSString *message = CFBridgingRelease(SecCopyErrorMessageString(status, NULL));
         return problem([NSString stringWithFormat:@"應用程式的簽署驗證失敗（%d）。請使用原裝已簽署的版本。%@",
                                                   (int)status, message ? [@" " stringByAppendingString:message] : @""]);
     }
 
-    if (hasQuarantine(target.url) || hasQuarantine(target.binary)) {
-        NSTask *assessment = [NSTask new];
-        assessment.executableURL = [NSURL fileURLWithPath:@"/usr/sbin/spctl"];
-        assessment.arguments = @[@"--assess", @"--type", @"execute", target.url.path];
-        assessment.environment = guestEnvironment();
-        assessment.standardOutput = NSFileHandle.fileHandleWithNullDevice;
-        assessment.standardError = NSFileHandle.fileHandleWithNullDevice;
-        NSError *error = nil;
-        if (![assessment launchAndReturnError:&error]) {
-            return problem([NSString stringWithFormat:@"無法執行 macOS 安全性評估。%@", error.localizedDescription ?: @""]);
+    if (assessment) {
+        if (!overlap) {
+            NSError *error = nil;
+            if (![assessment launchAndReturnError:&error]) return error;
+            [assessment waitUntilExit];
         }
-        [assessment waitUntilExit];
-        if (assessment.terminationReason != NSTaskTerminationReasonExit || assessment.terminationStatus != 0) {
-            return problem(@"macOS 未核准此下載的應用程式。請向開發者取得可信的版本。");
-        }
+        if (assessment.terminationReason != NSTaskTerminationReasonExit || assessment.terminationStatus != 0)
+            return problem(@"macOS 未核准此應用程式。請檢查開發者簽章及公證。");
+        if (assessed) *assessed = YES;
     }
 
     current = [[Target alloc] initWithURL:target.url];
     if (![target matchesFilesOf:current]) return problem(@"應用程式在驗證期間已變更，請重新選擇。");
     return nil;
+}
+
+static NSError *checkForRun(Target *target) {
+    return checkForRunPolicy(target, NO, NULL);
 }

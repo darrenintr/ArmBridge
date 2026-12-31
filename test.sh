@@ -12,6 +12,12 @@ export CLANG_MODULE_CACHE_PATH="$scratch/modules"
 Tests/Inspect.sh
 Tests/Integration.sh
 Tests/Brew.sh
+Tests/ZIP.sh
+Tests/Route.sh
+Tests/CLI.sh
+Tests/MemoryPerf.sh
+Tests/AOT.sh
+Tests/XPC.sh
 Tests/Formats.sh
 Tests/NativePlugin.sh
 Tests/KeychainUI.sh
@@ -21,6 +27,7 @@ Tests/GenericEnum.sh
 Tests/EnumTags.sh
 Tests/Strings.sh "$PWD/build/bin/hao" "$scratch"
 Tests/SwiftProbe.sh
+Tests/SwiftUI.sh
 Tests/Watch.sh "$PWD/build/bin/armbridge-watch" "$scratch"
 mkdir "$scratch/dry-run"
 Tools/enable.sh --dry-run --home "$scratch/dry-run"

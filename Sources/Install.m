@@ -1,11 +1,15 @@
-#import "Policy.h"
+#import "XPC.h"
+#import "Dock.h"
 #import "DiskImage.h"
+#import "Archive.h"
 #import <mach-o/dyld.h>
 #import <sys/file.h>
 #import <stdio.h>
 #import <CommonCrypto/CommonDigest.h>
 
+static BOOL silentInstall;
 static void report(NSDictionary *record) {
+    if (silentInstall) return;
     NSData *data = [NSJSONSerialization dataWithJSONObject:record options:NSJSONWritingSortedKeys error:nil];
     fwrite(data.bytes, 1, data.length, stdout);
     putchar('\n');
@@ -58,6 +62,64 @@ static NSError *signAndCheck(NSURL *bundle) {
     NSError *error = process(@"/usr/bin/codesign", @[@"--force", @"--sign", @"-", @"--timestamp=none", bundle.path], YES);
     if (!error) error = process(@"/usr/bin/codesign", @[@"--verify", @"--deep", @"--strict", bundle.path], NO);
     return error;
+}
+
+static NSError *prepareServices(NSURL *payload, NSURL *tools, NSMutableDictionary *receipt) {
+    if (receipt[@"Embedded"]) return nil;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSURL *dir = child(payload, @"Contents/XPCServices");
+    if (!isDir(dir) || ![standardURL(dir).path isEqual:dir.path]) return nil;
+    NSError *error = nil;
+    NSArray *files = [fm contentsOfDirectoryAtURL:dir includingPropertiesForKeys:nil
+                                         options:NSDirectoryEnumerationSkipsHiddenFiles error:&error];
+    if (!files) return error;
+    NSMutableSet *identifiers = [NSMutableSet set];
+    NSURL *development = nil;
+    NSDictionary *owner = receipt[@"Guest"];
+    unsigned flags = [signingInfo(payload)[(__bridge id)kSecCodeInfoFlags] unsignedIntValue];
+    BOOL local = (flags & 2) && ![owner[@"Team"] length] && ![owner[@"Downloaded"] boolValue] &&
+                 [owner[@"Mode"] isEqual:@"--arm-app"];
+    for (NSURL *service in files) {
+        if (![service.pathExtension isEqual:@"xpc"] || !isDir(service)) continue;
+        BOOL native = NO;
+        NSDictionary *info = serviceInfo(service, receipt[@"Guest"], &native);
+        if (!info) {
+            fprintf(stderr, "ArmBridge: skipped unsupported XPC service %s\n", service.lastPathComponent.UTF8String);
+            continue;
+        }
+        NSString *identifier = info[@"CFBundleIdentifier"];
+        if ([identifiers containsObject:identifier]) return problem(@"重複的 XPC 服務識別碼。");
+        [identifiers addObject:identifier];
+        // launchd discovers native services in the intact guest bundle.
+        if (native || !local) continue;
+        NSURL *binary = child(child(service, @"Contents/MacOS"), info[@"CFBundleExecutable"]);
+        if (process(child(tools, @"hao").path, @[@"--arm-app", @"--check-only", @"--", binary.path], YES)) continue;
+        if (!development) {
+            NSString *filename = [@"Development-" stringByAppendingString:payload.lastPathComponent];
+            development = child(payload.URLByDeletingLastPathComponent, filename);
+            if (![fm copyItemAtURL:payload toURL:development error:&error]) return error;
+        }
+        // Only edit our own temporary duplicate of a local ad-hoc build.
+        NSURL *target = child(child(development, @"Contents/XPCServices"), service.lastPathComponent);
+        if (![standardURL(target).path isEqual:target.path] || ![fm removeItemAtURL:target error:&error])
+            return error ?: problem(@"XPC 服務路徑錯誤。");
+        NSURL *macos = child(target, @"Contents/MacOS");
+        NSDictionary *metadata = @{@"CFBundleIdentifier":identifier, @"CFBundleExecutable":@"ArmBridgeXPC",
+            @"CFBundleName":@"ArmBridgeXPC", @"CFBundleVersion":@"1", @"CFBundlePackageType":@"XPC!",
+            @"XPCService":info[@"XPCService"], @"ArmBridgeService":codeID(service)};
+        if (![fm createDirectoryAtURL:macos withIntermediateDirectories:YES attributes:nil error:&error] ||
+            ![fm copyItemAtURL:child(tools, @"ArmBridgeXPC") toURL:child(macos, @"ArmBridgeXPC") error:&error] ||
+            ![metadata writeToURL:child(target, @"Contents/Info.plist") error:&error]) return error;
+        if ((error = signAndCheck(target))) return error;
+    }
+    if (development) {
+        if ((error = signAndCheck(development))) return error;
+        NSDictionary *guest = admit([[Target alloc] initWithURL:development], NO, &error);
+        if (!guest || ![guest[@"Mode"] isEqual:@"--arm-app"] || ![guest[@"ID"] isEqual:owner[@"ID"]])
+            return error ?: problem(@"本機 XPC 開發副本驗證失敗。");
+        receipt[@"DevelopmentXPC"] = guest;
+    }
+    return nil;
 }
 
 static NSError *assemble(NSURL *wrapper, Target *source, NSURL *tools, NSDictionary *receipt);
@@ -132,6 +194,8 @@ static NSError *assemble(NSURL *wrapper, Target *source, NSURL *tools, NSDiction
                         [file hasPrefix:@"HAO-"] ? @"Resources" : @"Helpers";
         if (![fm copyItemAtURL:child(tools, file) toURL:child(child(contents, dir), file) error:&error]) return error;
     }
+    NSMutableDictionary *generated = [receipt mutableCopy];
+    if ((error = prepareServices(payload, tools, generated))) return error;
     if ((error = prepareHelpers(wrapper, payload, tools, receipt))) return error;
     NSDictionary *pl = [NSDictionary dictionaryWithContentsOfURL:child(payload, @"Contents/Info.plist") error:&error];
     if (!pl) return error;
@@ -141,7 +205,7 @@ static NSError *assemble(NSURL *wrapper, Target *source, NSURL *tools, NSDiction
         @"CFBundleVersion":safeVersion(pl[@"CFBundleVersion"]),
         @"CFBundleShortVersionString":safeVersion(pl[@"CFBundleShortVersionString"]),
         @"CFBundlePackageType":@"APPL", @"LSMinimumSystemVersion":@"26.0",
-        @"NSHighResolutionCapable":@YES, @"ArmBridge":receipt
+        @"NSHighResolutionCapable":@YES, @"ArmBridge":generated
     } mutableCopy];
     if (copyIcon(payload, pl, resources, &error)) outer[@"CFBundleIconFile"] = @"Icon.icns";
     if (error) return error;
@@ -184,7 +248,9 @@ static int installLocked(Target *source, NSURL *dest, NSURL *tools, NSMutableDic
         if (automatic && ![receipt[@"Guest"][@"Team"] length] &&
             ![old[@"Guest"][@"CDHash"] isEqual:receipt[@"Guest"][@"CDHash"]])
             return fail(@"無法確認本機簽署更新的發行者，請手動安裝。", EX_NOPERM);
-        if ([old isEqual:receipt]) {
+        NSMutableDictionary *prior = [old mutableCopy];
+        [prior removeObjectForKey:@"DevelopmentXPC"];
+        if ([prior isEqual:receipt]) {
             report(@{@"status":@"current", @"app":final.path});
             return 0;
         }
@@ -225,7 +291,7 @@ static int install(Target *t, NSURL *dest, BOOL downloaded, BOOL automatic, NSNu
     NSString *host = codeID(child(tools, @"ArmBridgeHost"));
     if (!receipt || !host) return fail(@"安裝工具缺少已簽署的轉譯元件。", EX_CONFIG);
     [receipt addEntriesFromDictionary:@{@"Version":@1, @"Guest":guest, @"Payload":t.url.lastPathComponent,
-                                       @"Host":host, @"Layout":@2}];
+                                       @"Host":host, @"Layout":@3}];
     if (keychainPolicy.boolValue) receipt[@"NoKeychainUI"] = @YES;
     dest = dest.URLByStandardizingPath;
     if (![standardURL(dest).path isEqual:dest.path] || [dest.pathComponents containsObject:@"Contents"] ||
@@ -243,12 +309,96 @@ static int install(Target *t, NSURL *dest, BOOL downloaded, BOOL automatic, NSNu
     return status;
 }
 
+// Same-directory exchange keeps the launch path and the original inode.
+// Never edit the input, delete an existing backup, or write through a link.
+static int integrate(NSURL *path, BOOL restore, BOOL automatic) {
+    NSURL *app = path.URLByStandardizingPath, *parent = app.URLByDeletingLastPathComponent;
+    struct stat before, owner;
+    if (!getuid() || getuid() != geteuid() || ![app.pathExtension.lowercaseString isEqual:@"app"] ||
+        ![standardURL(app).path isEqual:app.path] || [app.pathComponents containsObject:@"Contents"] ||
+        lstat(app.fileSystemRepresentation, &before) || before.st_uid != getuid() || !S_ISDIR(before.st_mode) ||
+        lstat(parent.fileSystemRepresentation, &owner) || owner.st_uid != getuid() || (owner.st_mode & 0022))
+        return fail(@"只接受保存在自己私人目錄的應用程式。", EX_NOPERM);
+    int lock = open(parent.fileSystemRepresentation, directoryFlags);
+    if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB)) {
+        if (lock >= 0) close(lock);
+        return fail(@"目錄正在使用中。", EX_TEMPFAIL);
+    }
+    @try {
+        NSString *leaf = app.lastPathComponent;
+        NSData *data = [leaf dataUsingEncoding:NSUTF8StringEncoding];
+        unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+        CC_SHA256(data.bytes, (CC_LONG)data.length, digest);
+        NSString *key = hexData([NSData dataWithBytes:digest length:16]);
+        NSURL *backup = child(parent, [@".armbridge-saved-" stringByAppendingString:key]);
+        NSURL *saved = child(backup, leaf);
+        Target *current = [[Target alloc] initWithURL:app];
+        if (!current.valid) return fail(current.message, automatic ? EX_TEMPFAIL : EX_DATAERR);
+        if (current.native && !restore) { report(current.summary); return 0; }
+        if (restore && !current.native) return fail(@"目前已是 ARM 原件。", EX_USAGE);
+        struct stat directory;
+        BOOL exists = lstat(backup.fileSystemRepresentation, &directory) == 0;
+        if (!exists && errno != ENOENT) return fail(@"無法檢查原件目錄。", EX_CANTCREAT);
+        if (exists) {
+            if (!S_ISDIR(directory.st_mode) || directory.st_uid != getuid() || (directory.st_mode & 0077))
+                return fail(@"原件目錄不安全。", EX_NOPERM);
+            if (automatic) {
+                report(@{@"status":@"preserved", @"app":app.path});
+                return 0;
+            }
+        } else {
+            if (restore) return fail(@"找不到這個安裝位置的原件。", EX_NOINPUT);
+            if (mkdir(backup.fileSystemRepresentation, 0700)) return fail(@"無法保留原件。", EX_CANTCREAT);
+            silentInstall = YES;
+            int status = install(current, backup, hasQuarantine(app), automatic, nil);
+            silentInstall = NO;
+            if (status) { rmdir(backup.fileSystemRepresentation); return status; }
+        }
+        NSURL *wrapped = restore ? app : saved, *original = restore ? saved : app;
+        NSDictionary *metadata = [NSDictionary dictionaryWithContentsOfURL:child(wrapped, @"Contents/Info.plist") error:nil];
+        NSDictionary *receipt = metadata[@"ArmBridge"];
+        struct stat other, now;
+        if (![receipt isKindOfClass:NSDictionary.class] || ![receipt[@"Guest"] isKindOfClass:NSDictionary.class] ||
+            ![metadata[@"CFBundleExecutable"] isEqual:@"ArmBridgeHost"] || ![receipt[@"Payload"] isEqual:leaf] ||
+            ![standardURL(saved).path isEqual:saved.path] || lstat(saved.fileSystemRepresentation, &other) ||
+            other.st_uid != getuid() || !S_ISDIR(other.st_mode) ||
+            process(@"/usr/bin/codesign", @[@"--verify", @"--strict", @"--deep", wrapped.path], YES))
+            return fail(@"無法驗證相容版或保留的原件。", EX_DATAERR);
+        NSError *error = nil;
+        NSDictionary *guest = admit([[Target alloc] initWithURL:original],
+                                     [receipt[@"Guest"][@"Downloaded"] boolValue], &error);
+        if (!guest || !sameOwner(guest, receipt[@"Guest"]) ||
+            (!restore && ![guest isEqual:receipt[@"Guest"]]) ||
+            ![metadata[@"CFBundleIdentifier"] isEqual:identifier(guest)] ||
+            lstat(app.fileSystemRepresentation, &now) || !sameFile(before, now) ||
+            lstat(saved.fileSystemRepresentation, &now) || !sameFile(other, now) ||
+            renamex_np(saved.fileSystemRepresentation, app.fileSystemRepresentation, RENAME_SWAP))
+            return fail(error.localizedDescription ?: @"原件或安裝位置已改變，未作交換。", EX_DATAERR);
+        report(@{@"status":restore ? @"restored" : @"integrated", @"app":app.path, @"saved":saved.path});
+        return 0;
+    } @finally { close(lock); }
+}
+
 int main(int argc, char **argv) {
     (void)argv;
     @autoreleasepool {
         NSArray<NSString *> *args = NSProcessInfo.processInfo.arguments;
-        if (argc < 3 || !([args[1] isEqual:@"inspect"] || [args[1] isEqual:@"install"])) {
-            fprintf(stderr, "armbridge inspect APP|DMG\narmbridge install APP|DMG [--destination DIR] [--automatic] [--downloaded] [--expect-app NAME.app] [--no-keychain-ui|--default-keychain-ui]\n");
+        if (argc >= 3 && [args[1] isEqual:@"fix-dock"]) {
+            if (argc > 4 || (argc == 4 && ![args[3] isEqual:@"--dry-run"])) return EX_USAGE;
+            NSUInteger count = 0;
+            NSError *error = repairDock([NSURL fileURLWithPath:args[2].stringByExpandingTildeInPath], argc == 3, &count);
+            if (error) return fail(error.localizedDescription, EX_DATAERR);
+            report(@{@"status": argc == 3 ? @"checked" : @"dry-run", @"matchingPins":@(count)});
+            return 0;
+        }
+        if (argc >= 3 && ([args[1] isEqual:@"integrate"] || [args[1] isEqual:@"restore"])) {
+            BOOL restore = [args[1] isEqual:@"restore"];
+            if (argc != 3 && (restore || argc != 4 || ![args[3] isEqual:@"--automatic"])) return EX_USAGE;
+            return integrate([NSURL fileURLWithPath:args[2].stringByExpandingTildeInPath], restore, argc == 4);
+        }
+        BOOL launch = argc >= 3 && [args[1] isEqual:@"open"];
+        if (argc < 3 || !(launch || [args[1] isEqual:@"inspect"] || [args[1] isEqual:@"install"])) {
+            fprintf(stderr, "armbridge fix-dock APP [--dry-run]\narmbridge integrate|restore APP\narmbridge open APP|DMG|ZIP [--destination DIR]\narmbridge inspect APP|DMG|ZIP\narmbridge install APP|DMG|ZIP [--destination DIR] [--automatic] [--downloaded] [--expect-app NAME.app] [--no-keychain-ui|--default-keychain-ui]\n");
             return EX_USAGE;
         }
         BOOL inspect = [args[1] isEqual:@"inspect"], automatic = NO;
@@ -269,6 +419,7 @@ int main(int argc, char **argv) {
             else if (!inspect && !keychainPolicy && [args[i] isEqual:@"--default-keychain-ui"]) keychainPolicy = @NO;
             else return fail(@"參數無效。", EX_USAGE);
         }
+        if (automatic && launch) return fail(@"背景安裝不會啟動程式。", EX_USAGE);
         if (automatic && keychainPolicy) return fail(@"自動安裝不能更改鑰匙圈互動設定。", EX_USAGE);
         NSURL *source = [NSURL fileURLWithPath:args[2].stringByExpandingTildeInPath];
         NSURL *dest = [NSURL fileURLWithPath:path.stringByExpandingTildeInPath isDirectory:YES];
@@ -280,8 +431,19 @@ int main(int argc, char **argv) {
             if (!t.valid) return fail(t.message, automatic ? EX_TEMPFAIL : EX_DATAERR);
             if (expectedApp && t.native)
                 return fail(@"套件含有原生 Intel 版本，請使用 Homebrew 原生安裝。", EX_DATAERR);
-            return install(t, dest, downloaded || quarantine, automatic, keychainPolicy);
+            if (launch && t.native && ![source.pathExtension.lowercaseString isEqual:@"app"])
+                return fail(@"原生 App 請先從安裝包複製到應用程式目錄。", EX_DATAERR);
+            int result = install(t, dest, downloaded || quarantine, automatic, keychainPolicy);
+            if (result || !launch) return result;
+            NSURL *target = t.native ? t.url : child(dest, t.url.lastPathComponent);
+            if (process(@"/usr/bin/open", @[target.path], NO)) return fail(@"無法啟動應用程式。", EX_UNAVAILABLE);
+            return 0;
         };
+        if ([source.pathExtension.lowercaseString isEqual:@"zip"]) {
+            NSError *error = nil;
+            int result = withZIP(source, toolFolder(), visit, &error);
+            return error ? fail(error.localizedDescription, EX_DATAERR) : result;
+        }
         if ([source.pathExtension.lowercaseString isEqual:@"dmg"]) {
             NSError *error = nil;
             int result = withDiskImage(source, visit, &error);

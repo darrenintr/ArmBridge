@@ -1141,7 +1141,7 @@ static inline __attribute__((always_inline)) void native_step_with(hao_seg *seg,
  * thread is outside guest code (IN_GUEST 0), as it is in run_loop.
  * Returns 0 when the call was made, 1 to leave.
  */
-/* native_step for a plan with raw set (hao_plan.raw: a Swift runtime reference counting or exclusivity
+/* native_step for a plan with raw set (hao_plan.raw: a C memory leaf or Swift runtime reference counting or exclusivity
  * entry point): a C call of x0-x5, the result to x0. None of native_step's conversions applies to it (no
  * argument is code, nothing is typed, no result is converted), and its callers make it around nearly every
  * Swift copy and destroy. Registered guest Swift objects among the arguments are prepared as for any

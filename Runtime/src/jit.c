@@ -39,11 +39,14 @@
 #include "hao/aot_mapped_vm.h"
 #include "hao/gmap.h"
 #include <dlfcn.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <pwd.h>
 #include <signal.h>
 #include <sys/acl.h>
+#include <sys/file.h>
+#include <sys/mount.h>
 #include <mach-o/fat.h>
 #include <mach-o/loader.h>
 #include <mach-o/getsect.h>
@@ -5632,7 +5635,8 @@ static void emit_block(tctx *t, uint64_t pc, const uint32_t *insns, int n)
 /* Literals of Swift function values that still hold the guest address (closure_pool), and the entries
  * to write there once made outside jit_lock (closure_drain). A leaf lock: nothing is taken under it. */
 #define CLOSURE_PEND 1024
-static struct { uint8_t *lit; uint64_t guest; } closure_pend[CLOSURE_PEND];
+struct closure_patch { uint8_t *lit; uint64_t target; };
+static struct closure_patch closure_pend[CLOSURE_PEND];
 static unsigned closure_npend;
 static pthread_mutex_t closure_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t st_closure_entries;   /* literals given a Swift entry after the block was made */
@@ -5644,37 +5648,59 @@ static void closure_note(uint8_t *lit, uint64_t guest)
     hao_crit_enter();
     pthread_mutex_lock(&closure_lock);
     if (closure_npend < CLOSURE_PEND) {
-        closure_pend[closure_npend].lit = lit;
-        closure_pend[closure_npend].guest = guest;
+        closure_pend[closure_npend] = (struct closure_patch){lit, guest};
         __atomic_store_n(&closure_npend, closure_npend + 1, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&closure_lock);
     hao_crit_leave();
 }
 
-/* No lock held: make the noted literals' entries and write them in (an aligned 8-byte store; the code
- * that loads one is right with either value) */
+/* Resolve a bounded group from one page before opening its write mapping.
+ * Guest code can read these aligned literals before or after each atomic store. */
+#define CLOSURE_BATCH 16
 __attribute__((noinline)) static void closure_drain(void)
 {
+    struct closure_patch patches[CLOSURE_BATCH];
+    const uintptr_t page_mask = ~(uintptr_t)(WX_PAGE - 1);
     for (;;) {
+        unsigned count = 0;
         hao_crit_enter();
         pthread_mutex_lock(&closure_lock);
         unsigned n = closure_npend;
-        uint8_t *lit = n ? closure_pend[n - 1].lit : NULL;
-        uint64_t guest = n ? closure_pend[n - 1].guest : 0;
-        if (n) __atomic_store_n(&closure_npend, n - 1, __ATOMIC_RELEASE);
+        if (n) {
+            uintptr_t page = (uintptr_t)closure_pend[n - 1].lit & page_mask;
+            do {
+                patches[count++] = closure_pend[--n];
+            } while (n && count < CLOSURE_BATCH && ((uintptr_t)closure_pend[n - 1].lit & page_mask) == page);
+            __atomic_store_n(&closure_npend, n, __ATOMIC_RELEASE);
+        }
         pthread_mutex_unlock(&closure_lock);
         hao_crit_leave();
-        if (!n) return;
-        uint64_t e = hao_swift_thunk_for(guest);
-        if (e == guest) continue;
+        if (!count) return;
+
+        uintptr_t lo = UINTPTR_MAX, hi = 0;
+        unsigned ready = 0;
+        for (unsigned k = 0; k < count; k++) {
+            uint64_t entry = hao_swift_thunk_for(patches[k].target);
+            if (entry == patches[k].target) continue;
+            uintptr_t at = (uintptr_t)patches[k].lit;
+            if (at < lo) lo = at;
+            if (at > hi) hi = at;
+            patches[ready++] = (struct closure_patch){patches[k].lit, entry};
+        }
+        if (!ready) continue;
+
+        size_t span = hi - lo + sizeof(uint64_t);
         hao_crit_enter();
         hao_wx_win win;
-        uint64_t *w = hao_wx_begin(lit, 8, &win);
+        uint8_t *w = hao_wx_begin((void *)lo, span, &win);
         if (w) {
-            __atomic_store_n(w, e, __ATOMIC_RELAXED);
-            hao_wx_end(&win, 8);
-            __atomic_fetch_add(&st_closure_entries, 1, __ATOMIC_RELAXED);
+            for (unsigned k = 0; k < ready; k++) {
+                uintptr_t offset = (uintptr_t)patches[k].lit - lo;
+                __atomic_store_n((uint64_t *)(w + offset), patches[k].target, __ATOMIC_RELAXED);
+            }
+            hao_wx_end(&win, span);
+            __atomic_fetch_add(&st_closure_entries, ready, __ATOMIC_RELAXED);
         }
         hao_crit_leave();
         if (!w) return;   /* frozen (a fork child): the literals keep the guest address */
@@ -6145,6 +6171,29 @@ static int aot_dirs(hao_aot_dir *d, int *w, char *why, size_t n)
     char home[1024];
     const char *pw = tier == HAO_ENV_OPEN ? aot_pw_dir(eu, home, sizeof home) : NULL;
     return hao_aot_dirs_for(tier, eu, pw, hao_opt.cache, d, w, why, n);
+}
+
+bool hao_aot_app_enabled;
+
+static int aot_app_dirs(hao_aot_dir *d, int *w, char *why, size_t n)
+{
+    int nd = aot_dirs(d, w, why, n);
+    if (!hao_aot_app_enabled || *w < 0 || d[*w].kind != HAO_AOT_USER) return nd;
+    char home[1024];
+    if (nd == HAO_AOT_MAX_DIRS || !aot_pw_dir(geteuid(), home, sizeof home)) {
+        *w = -1;
+        return nd;
+    }
+    size_t prefix = strlen(home);
+    while (prefix > 1 && home[prefix - 1] == '/') prefix--;
+    int len = snprintf(d[nd].path, sizeof d[nd].path, "%.*s/Library/Caches/ArmBridge/AOT", (int)prefix, home);
+    if (len < 0 || len >= (int)sizeof d[nd].path) {
+        *w = -1;
+        return nd;
+    }
+    d[nd].kind = HAO_AOT_USER;
+    *w = nd;
+    return nd + 1;
 }
 
 int hao_aot_current_dirs(hao_aot_dir *dirs)
@@ -6972,7 +7021,8 @@ bool hao_aot_load(hao_image *im)
     hao_aot_dir dirs[HAO_AOT_MAX_DIRS];
     int w;
     char why[512], name[64];
-    int nd = aot_dirs(dirs, &w, why, sizeof why);
+    int nd = im == hao_main_image ? aot_app_dirs(dirs, &w, why, sizeof why) :
+                                   aot_dirs(dirs, &w, why, sizeof why);
     if (!nd && why[0] && hao_verbose) fprintf(HAO_DIAG, "hao: %s\n", why);
     aot_name(im, name, sizeof name, "aot");
     uint64_t lo[HAO_MAX_RANGES], hi[HAO_MAX_RANGES];
@@ -7250,7 +7300,7 @@ static bool write_all(int fd, const uint8_t *p, size_t n)
 /* Translate every reachable block of `im` into one position-independent
  * blob and write it to dfd/<uuid>.aot. */
 static int aot_generate(hao_image *im, const uint8_t *gen, int dfd, const hao_aot_dir *d, const char *dir, const aot_id *id,
-                        uint64_t cpu, bool verbose, bool mapped)
+                        uint64_t cpu, bool verbose, bool mapped, uint64_t limit)
 {
     int rc = -1, ofd = -1;
     bool oom = false;
@@ -7312,7 +7362,7 @@ static int aot_generate(hao_image *im, const uint8_t *gen, int dfd, const hao_ao
      * with the existing 64-MiB floor. This is a bounded estimate, not a proof
      * of expansion size: the existing checked overflow still refuses a cache
      * rather than relocating live emitter pointers or writing partial output. */
-    const size_t maxbuf = (size_t)1 << 30;
+    const size_t maxbuf = limit < (1u << 30) ? (size_t)limit : (1u << 30);
     uint64_t code_bytes = 0;
     for (int k = 0; k < im->ncode; k++) {
         uint64_t n = im->code_hi[k] - im->code_lo[k];
@@ -7320,7 +7370,7 @@ static int aot_generate(hao_image *im, const uint8_t *gen, int dfd, const hao_ao
         code_bytes += n;
     }
     size_t bufsz = (size_t)code_bytes * 16;
-    if (bufsz < (64u << 20)) bufsz = 64u << 20;
+    if (bufsz < (64u << 20)) bufsz = maxbuf < (64u << 20) ? maxbuf : (64u << 20);
     buf = malloc(bufsz);
     t.links = malloc(1024 * sizeof *t.links);
     t.caplinks = 1024;
@@ -7447,6 +7497,7 @@ static int aot_generate(hao_image *im, const uint8_t *gen, int dfd, const hao_ao
     h.nlinks = (uint32_t)nl;
     h.code_size = xb_len(&t.b);
     h.file_size = sizeof h + nents * sizeof *ents + nl * sizeof *links + h.code_size;
+    if (h.file_size > limit) goto out;
     file = malloc((size_t)h.file_size);
     if (!file) goto oom;
     uint8_t *q = file + sizeof h;
@@ -7504,7 +7555,7 @@ out:
  * (aot_open_dir_create checked that only this user, or root, can write
  * there): created exclusively with mode 0600, so from its first byte nobody
  * else can change it. Returns its descriptor, and its name in tmp. */
-static int aot_private_copy(const char *path, int dfd, char *tmp, size_t tn, char *why, size_t n)
+static int aot_private_copy(const char *path, int dfd, char *tmp, size_t tn, char *why, size_t n, uint64_t limit)
 {
     enum { CHUNK = 1 << 20 };
     int sfd = open(path, O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC), tfd = -1;
@@ -7513,6 +7564,7 @@ static int aot_private_copy(const char *path, int dfd, char *tmp, size_t tn, cha
     tmp[0] = 0;
     if (sfd < 0) { snprintf(why, n, "open %s: %s", path, strerror(errno)); return -1; }
     if (fstat(sfd, &st) != 0 || !S_ISREG(st.st_mode)) { snprintf(why, n, "%s: not a regular file", path); goto fail; }
+    if ((uint64_t)st.st_size > limit) { snprintf(why, n, "%s: too large for automatic AOT", path); goto fail; }
     snprintf(tmp, tn, ".guest.%d.%08x", (int)getpid(), arc4random());
     tfd = openat(dfd, tmp, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (tfd < 0) { snprintf(why, n, "%s: cannot create a private copy: %s", path, strerror(errno)); tmp[0] = 0; goto fail; }
@@ -7576,7 +7628,45 @@ int hao_aot_generate_file(const char *path, bool verbose, const char *cache_dir,
     return hao_aot_generate_file_format(path, verbose, cache_dir, cpu, false);
 }
 
-int hao_aot_generate_file_format(const char *path, bool verbose, const char *cache_dir, uint64_t cpu, bool mapped)
+/* Serialize workers sharing a cache. Budget the private input copy and
+ * the atomic output file, including any remnants of interrupted work. */
+static uint64_t aot_app_budget(int dfd)
+{
+    if (flock(dfd, LOCK_EX | LOCK_NB) != 0) return 0;
+    struct stat st;
+    struct statfs fs;
+    if (fstat(dfd, &st) != 0 || st.st_uid != geteuid() ||
+        fstatfs(dfd, &fs) != 0 || fs.f_bsize == 0 || fs.f_bavail <= (1ull << 30) / fs.f_bsize)
+        return 0;
+    const uint64_t max_total = 512ull << 20, max_file = 128ull << 20;
+    uint64_t free_bytes = (uint64_t)fs.f_bavail * fs.f_bsize - (1ull << 30);
+    int scan = openat(dfd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (scan < 0) return 0;
+    DIR *entries = fdopendir(scan);
+    if (!entries) { close(scan); return 0; }
+    uint64_t stored = 0;
+    for (;;) {
+        errno = 0;
+        struct dirent *entry = readdir(entries);
+        if (!entry) {
+            if (errno) stored = max_total;
+            break;
+        }
+        struct stat item;
+        if (fstatat(dfd, entry->d_name, &item, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISREG(item.st_mode)) continue;
+        if ((uint64_t)item.st_size >= max_total - stored) {
+            stored = max_total;
+            break;
+        }
+        stored += (uint64_t)item.st_size;
+    }
+    closedir(entries);
+    uint64_t budget = max_total - stored;
+    if (budget > free_bytes) budget = free_bytes;
+    return budget / 2 < max_file ? budget / 2 : max_file;
+}
+
+static int aot_generate_file(const char *path, bool verbose, const char *cache_dir, uint64_t cpu, bool mapped, bool automatic)
 {
     const uint8_t *gen = aot_gen();
     if (!gen) { fprintf(stderr, "hao-aot: this hao build has no LC_UUID\n"); return -1; }
@@ -7588,13 +7678,17 @@ int hao_aot_generate_file_format(const char *path, bool verbose, const char *cac
         /* --cache: named on the command line, so taken whatever the tier ignores of the environment */
         if (!hao_aot_dir_explicit(hao_env_tier(), cache_dir, &dirs[0], why, sizeof why)) { fprintf(stderr, "hao-aot: %s\n", why); return -1; }
         w = 0;
+    } else if (automatic) {
+        aot_app_dirs(dirs, &w, why, sizeof why);
     } else {
         aot_dirs(dirs, &w, why, sizeof why);
     }
     if (w < 0) { fprintf(stderr, "hao-aot: no trusted AOT cache directory%s%s\n", why[0] ? ": " : "", why); return -1; }
     int dfd = aot_open_dir_create(&dirs[w], canon, sizeof canon, why, sizeof why);
     if (dfd < 0) { fprintf(stderr, "hao-aot: %s rejected: %s\n", dirs[w].path, why); return -1; }
-    int tfd = aot_private_copy(path, dfd, tmp, sizeof tmp, why, sizeof why);
+    uint64_t limit = automatic ? aot_app_budget(dfd) : UINT64_MAX;
+    if (limit < sizeof(hao_aot_hdr)) { close(dfd); return -1; }
+    int tfd = aot_private_copy(path, dfd, tmp, sizeof tmp, why, sizeof why, limit);
     if (tfd < 0) { fprintf(stderr, "hao-aot: %s\n", why); close(dfd); return -1; }
     snprintf(tpath, sizeof tpath, "%s/%s", canon, tmp);
     hao_image *im = hao_map_image_only(tpath, err, sizeof err);
@@ -7643,6 +7737,7 @@ int hao_aot_generate_file_format(const char *path, bool verbose, const char *cac
             goto out;
         }
     } else {
+        if (automatic) goto out;
         if (mapped) { fprintf(stderr, "hao-aot: %s: mapped caches require a signed guest\n", path); goto out; }
         if (aot_dir_system(&dirs[w], canon, dfd)) {
             fprintf(stderr, "hao-aot: %s: not code signed: %s is a system cache directory, which holds caches for signed code only; "
@@ -7655,7 +7750,10 @@ int hao_aot_generate_file_format(const char *path, bool verbose, const char *cac
         /* a cache this image would already load, here or in a directory a run of it reads, that uses
          * no CPU feature outside the profile asked for: nothing to write */
         hao_aot_dir rd[HAO_AOT_MAX_DIRS];
-        int rn = cache_dir ? 0 : aot_read_dirs(lv, rd, why, sizeof why);
+        if (automatic && lv) goto out;
+        int write_index;
+        int rn = cache_dir ? 0 : automatic ? aot_app_dirs(rd, &write_index, why, sizeof why) :
+                                            aot_read_dirs(lv, rd, why, sizeof why);
         char where[PATH_MAX + 80];
         if (cache_dir) { rd[0] = dirs[0]; rn = 1; }
         if (!mapped && rn > 0 && aot_state(im, rd, rn, cpu, where, sizeof where, why, sizeof why) == 0) {
@@ -7670,12 +7768,24 @@ int hao_aot_generate_file_format(const char *path, bool verbose, const char *cac
             goto out;
         }
     }
-    rc = aot_generate(im, gen, dfd, &dirs[w], canon, &id, cpu, verbose, mapped);
+    rc = aot_generate(im, gen, dfd, &dirs[w], canon, &id, cpu, verbose, mapped, limit);
 out:
     if (im) hao_unload_image(im);     /* and with it the last reference to the private copy */
     close(tfd);
     close(dfd);
     return rc;
+}
+
+int hao_aot_generate_file_format(const char *path, bool verbose, const char *cache_dir, uint64_t cpu, bool mapped)
+{
+    return aot_generate_file(path, verbose, cache_dir, cpu, mapped, false);
+}
+
+int hao_aot_warm_app(const char *path)
+{
+    if (hao_env_tier() != HAO_ENV_OPEN || geteuid() < 501 || path[0] != '/') return -1;
+    hao_aot_app_enabled = true;
+    return aot_generate_file(path, false, NULL, hao_cpu_features(), false, true);
 }
 
 /* HAO_AOT_LEARN (ordinary processes only): blocks the AOT cache missed

@@ -65,7 +65,8 @@ static NSDictionary *engineIDs(NSURL *helpers) {
 // This is a preflight, never an authority for execution. The runtime opens
 // the ARM slice again and checks the exact bytes handed to its loader.
 static NSDictionary *admit(Target *t, BOOL fromDownload, NSError **failure) {
-    NSError *error = checkForRun(t);
+    BOOL assessed = NO;
+    NSError *error = checkForRunPolicy(t, fromDownload, &assessed);
     if (error) { *failure = error; return nil; }
     if (t.native) { *failure = problem(@"此程式已有 Intel 版本，請直接用 Finder 開啟。"); return nil; }
     NSDictionary *code = signingInfo(t.url);
@@ -84,7 +85,7 @@ static NSDictionary *admit(Target *t, BOOL fromDownload, NSError **failure) {
         *failure = problem(@"本機無法保留這個程式的沙盒或簽署限制，已停止轉譯。");
         return nil;
     }
-    if ((fromDownload || hosted) && !hasQuarantine(t.url) && !hasQuarantine(t.binary)) {
+    if (!assessed && (hosted || hasQuarantine(t.url) || hasQuarantine(t.binary))) {
         error = process(@"/usr/sbin/spctl", @[@"--assess", @"--type", @"execute", t.url.path], YES);
         if (error) { *failure = problem(@"macOS 未核准此應用程式。請檢查開發者簽章及公證。"); return nil; }
     }

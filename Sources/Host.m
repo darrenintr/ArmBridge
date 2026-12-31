@@ -32,17 +32,28 @@ int main(int argc, char **argv) {
         NSDictionary *expected = receipt[@"Guest"];
         NSDictionary *actual = admit(t, [expected[@"Downloaded"] boolValue], &error);
         if (!actual || ![actual isEqual:expected]) return refuse(error.localizedDescription ?: @"原始套件的簽章已改變，請重新安裝。");
+        if (receipt[@"DevelopmentXPC"]) {
+            if ([expected[@"Team"] length] || [expected[@"Downloaded"] boolValue] ||
+                ![expected[@"Mode"] isEqual:@"--arm-app"]) return refuse(@"不支援此 XPC 配置。");
+            NSURL *dev = child(payload.URLByDeletingLastPathComponent, [@"Development-" stringByAppendingString:name]);
+            t = [[Target alloc] initWithURL:dev];
+            NSDictionary *checked = admit(t, NO, &error);
+            if (![standardURL(dev).path isEqual:dev.path] || ![checked isEqual:receipt[@"DevelopmentXPC"]] ||
+                ![checked[@"ID"] isEqual:expected[@"ID"]] || ![checked[@"Mode"] isEqual:expected[@"Mode"]])
+                return refuse(@"本機 XPC 開發副本驗證失敗。");
+        }
         NSURL *engine = child(root, @"Contents/Helpers/hao");
         NSDictionary *helpers = engineIDs(child(root, @"Contents/Helpers"));
         if (!helpers || ![helpers isEqual:[receipt dictionaryWithValuesForKeys:helpers.allKeys]])
             return refuse(@"轉譯引擎或支援程式已被改動，請重新安裝。");
         NSDictionary *env = guestEnvironment();
-        char **args = calloc(argc + 5, sizeof(char *));
+        char **args = calloc(argc + 6, sizeof(char *));
         char **vars = calloc(env.count + 1, sizeof(char *));
         if (!args || !vars) return EX_OSERR;
         args[0] = (char *)engine.fileSystemRepresentation;
         args[1] = (char *)[actual[@"Mode"] UTF8String];
         int next = 2;
+        if ([actual[@"Mode"] isEqual:@"--arm-app"]) args[next++] = "--warm-app-aot";
         if ([receipt[@"NoKeychainUI"] isEqual:@YES]) args[next++] = "--no-keychain-ui";
         args[next++] = "--";
         args[next++] = (char *)t.binary.fileSystemRepresentation;

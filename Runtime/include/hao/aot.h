@@ -205,7 +205,7 @@ bool hao_entitlement_on(const char *xml, size_t n, const char *key);
 enum { HAO_AOT_SYS_RO, HAO_AOT_SYS, HAO_AOT_USER, HAO_AOT_EXPLICIT };
 #define HAO_AOT_SYS_RO_DIR "/usr/lib/hao/aot"
 #define HAO_AOT_SYS_DIR "/private/var/db/hao"
-#define HAO_AOT_MAX_DIRS 3
+#define HAO_AOT_MAX_DIRS 4
 /* Guest-record region files (<cache UUID>.region) a live update installs
  * without a new image: on the Data volume under /Library/Apple, which every
  * sandbox profile that imports system.sb and every App Sandbox may read

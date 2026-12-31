@@ -63,4 +63,60 @@
 | 另一套 App | `brew install --cask google-gemini` 取得的 DMG 與先前使用者提供的版本逐位元組摘要相同。原有相容版目錄未被取代，主程式持續運行，`NoKeychainUI` 保留為 true |
 | 其他種類 | `brew install --dry-run tree` 由 Homebrew 處理。另用模擬套件測試一般公式、Intel 和 Universal cask 原樣轉交及拒絕不符合條件的安裝包 |
 
-共同的分流依據是 Homebrew 官方資料與實際套件檢查，沒有寫入已測程式的名稱或 ID 作為條件。這次實測不涵蓋任意終端安裝腳本、ARM 命令列執行檔、ZIP、PKG 或必須安裝系統服務的 App。這些套件的處理方式詳見 [使用說明](../README.md)。
+共同的分流依據是 Homebrew 官方資料與實際套件檢查，沒有寫入已測程式的名稱或 ID 作為條件。這次 Homebrew 實機下載採用 DMG。ZIP 分流及獨立 ARM 命令另用測試檔案驗證。任意終端安裝腳本、PKG 或必須安裝系統服務的 App 仍不在驗收範圍內。這些套件的處理方式詳見 [使用說明](../README.md)。
+
+## 2026-12-31 第二輪整合
+
+這次在 Intel macOS 26.7.4 本機驗證。所有自動安裝都保留來源，只有明確選取「安裝並開啟」才接著啟動。
+
+| 項目 | 觀察結果 |
+| --- | --- |
+| 同一路徑安裝 | 監察器在受管理目錄內換成 Intel 入口，原始 ARM App 內容相同。還原後 inode 與原本一致，重新掃描不會重新接管 |
+| Finder Services | 用私有貼上板呼叫系統服務，安裝並由 LaunchServices 開啟新建的 ARM64 背景測試 App，讀到它輸出的完成標記 |
+| Dock | 固定項目的 URL 和書籤原指向內層 ARM App。修正後，兩者都解析到外層相容版，保留原本位置。重新載入 Dock 並啟動 Gemini，實際 Dock 畫面只有一個彩色圖示和執行指示點。直接查詢 ARM 原件或系統回報的原件圖示仍可能看到禁止標記 |
+| CLI | ARM64、Intel、Universal、腳本、PATH、引數、環境、輸入輸出、結束狀態和命令註冊均有測試。拒絕已變更、未簽章、受隔離、特權或受限的 ARM 命令 |
+| ZIP、Homebrew | 21 項套件分流測試。另有實際 ZIP 安裝、執行和比對，以及多 App、路徑越界、連結、同名及下載檢查 |
+| AOT | 首次執行後建立快取，第二次由引擎確認命中。損壞快取會回退並修復，內容改變但 UUID 不變時重建。另測試目錄權限、儲存及單檔上限。Gemini 不適用這條自動快取路徑 |
+| XPC | 原生對照、ARM 用戶端加原生沙盒服務、ARM 用戶端加本機開發用 ARM 服務，三組均在不同 PID 回傳 361。原生沙盒服務檢查了容器內的 home 路徑。未能維持沙盒的 ARM 服務不建立入口，要求 App Sandbox 的主程式會被拒絕 |
+| SwiftUI | NSHostingView 佈局由 8×4 改為 10×4。ImageRenderer 的 32 個 RGBA 像素與原生參考相符 |
+| Metal | 原生 x86_64 的預設裝置及列舉均沒有結果。使用獨立 RedNavi 離屏測試後端，原生和 ARM64 兩次 GPU 提交均得到 32 筆運算結果，總和 13936，16 個繪圖像素及 48 個清除像素，完成回呼各一次。僅限 RX 7600 的指定測試後端，沒有證明一般程式的 GPU 加速或螢幕幀率 |
+
+Gemini 附帶的 backup_manager.xpc 要求 Endpoint Security 權限，沒有建立轉譯入口。這次新版只重驗啟動、視窗、圖示和本機設定，未重新傳送對話或登出帳戶。
+
+## 跨應用程式性能測量
+
+所有改動都在共用的引擎和安裝程式。以下是測試程式的局部耗時，不能換算為整個 App 的加速幅度。
+
+| 工作量 | 改動前 | 改動後 | 方法 |
+| --- | ---: | ---: | --- |
+| 10 萬輪記憶體與字串操作 | 56.54 ms | 38.98 ms | 實際 C 函式位址與已知簽名都符合時，改用整數與指標呼叫路徑。新舊交錯各 5 次取中位數 |
+| SwiftUI 八行內容更新 | 220 µs | 215 µs | 每次檢查佈局。排除前 20 次，每組 2,800 次，新舊各 5 組的 p50 中位數。靜態同步 getter 不再掃描無關的回呼參數 |
+| 同一頁密集 Swift 閉包 JIT | 424.0 ms | 325.8 ms | 16,000 個，10 對。寫入視窗次數由 33,277 降至 18,307 |
+| 分散閉包 JIT 對照 | 25.53 ms | 25.48 ms | 每區塊一個，15 對，差異很小 |
+| 密集閉包延遲載入 AOT | 66.11 ms | 11.50 ms | 8 對。兩版都修正 9,344 個項目，17,027 個 AOT 區塊且沒有 JIT 區塊。一般 SwiftUI 測試沒有命中這個批次處理條件 |
+
+在小型主程式上，完整簽章驗證和系統來源評估並行可節省部分等候時間。在大型程式上反而較慢，因此只有不超過 16 MiB 的主程式才採用並行，兩項檢查仍須通過。Gemini 兩次獨立觀察由開啟要求到第一個可見視窗分別約 39.4 秒和 21.6 秒。舊版在取樣、系統負載與快取狀態不同的條件下執行，不能把差異歸因於新引擎。未量到真實互動延遲和螢幕幀率。
+
+### 重現方式
+
+先建置新舊版本，各保留完整的 bin 目錄。以下從專案根目錄執行。Metal 測試另需對應的工具鏈和裝置，並獨立於預設測試套件。
+
+```sh
+./build.sh
+./test.sh
+COUNT=2800 ./Tests/UIBenchmark.sh /path/to/previous/bin/hao build/bin/hao
+./Tests/MemoryPerf.sh /path/to/previous/bin/hao build/bin/hao
+python3 Tests/ClosurePerf.py /path/to/previous/bin/hao build/bin/hao --pairs 10
+python3 Tests/ClosurePerf.py /path/to/previous/bin/hao build/bin/hao --pairs 8 --aot
+clang -O2 -fobjc-arc -ISources -framework Foundation -framework Security Tests/Admission.m -o build/admission
+build/admission "$HOME/Applications/ArmBridge/SpeedCrunch.app"
+./Tests/Metal.sh
+```
+
+選用已驗證的本機 RedNavi 離屏後端時，測試宿主會先初始化原生裝置和依賴。ARM64 測試程式另行配置緩衝、編碼命令、提交並讀回結果，不會修改系統驅動程式。
+
+```sh
+bundle=/path/to/Offscreen/RedNaviMTLDriver.bundle
+vk="$bundle/Contents/Resources/vk"
+RN_METAL_COMPUTE=1 REDNAVI_OFFSCREEN_BUNDLE="$bundle" RN_VK_DIR="$vk" RN_AIR_TRANSLATOR_DIR="$vk" ./Tests/Metal.sh
+```

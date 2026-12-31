@@ -18,7 +18,7 @@ static BOOL pathIsWithin(NSString *path, NSString *directory) {
 }
 
 static BOOL diskImageName(NSString *name) {
-    return [name.pathExtension.lowercaseString isEqualToString:@"dmg"];
+    return [@[@"dmg", @"zip"] containsObject:name.pathExtension.lowercaseString];
 }
 
 static BOOL candidateName(NSString *name, BOOL inbox) {
@@ -128,7 +128,8 @@ static void receiveEvents(ConstFSEventStreamRef stream, void *context, size_t co
 - (void)observeItem:(NSURL *)url baseline:(BOOL)baseline force:(BOOL)force {
     NSString *path = url.path;
     BOOL inInbox = [path.stringByDeletingLastPathComponent isEqualToString:_inbox.path];
-    if (!inInbox && pathIsWithin(path, _destination.path)) return;
+    BOOL direct = [path.stringByDeletingLastPathComponent isEqual:_destination.path];
+    if (!inInbox && !direct && pathIsWithin(path, _destination.path)) return;
     BOOL diskImage = diskImageName(url.lastPathComponent);
     WatchedItem *item = _items[path];
     NSArray *stamp = diskImage ? diskImageStamp(url) : appStamp(url, item.binary);
@@ -221,7 +222,9 @@ static void receiveEvents(ConstFSEventStreamRef stream, void *context, size_t co
 - (int)installItem:(WatchedItem *)item {
     NSTask *task = [NSTask new];
     task.executableURL = _installer;
-    task.arguments = @[@"install", item.url.path, @"--destination", _destination.path, @"--automatic"];
+    if ([item.url.URLByDeletingLastPathComponent.path isEqual:_destination.path])
+        task.arguments = @[@"integrate", item.url.path, @"--automatic"];
+    else task.arguments = @[@"install", item.url.path, @"--destination", _destination.path, @"--automatic"];
     NSError *error = nil;
     if (![task launchAndReturnError:&error]) {
         fprintf(stderr, "armbridge-watch: %s\n", error.localizedDescription.UTF8String);
@@ -370,6 +373,10 @@ int main(void) {
             [sources addObjectsFromArray:@[directoryURL(@"/Applications"), directoryURL(@"~/Applications")]];
             if (!inbox) inbox = directoryURL(@"~/Applications/ArmBridge/Install");
         }
+        // Only the dedicated, user-managed output folder permits a same-path
+        // exchange. Other watched locations always keep their original paths.
+        if (inbox && [inbox.URLByDeletingLastPathComponent.path isEqual:destination.path])
+            [sources addObject:destination];
         if (inbox && [inbox.path caseInsensitiveCompare:directoryURL(@"~/Downloads").path] == NSOrderedSame) {
             fprintf(stderr, "armbridge-watch: choose a dedicated install inbox outside the Downloads folder itself\n");
             return EX_USAGE;

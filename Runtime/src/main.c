@@ -17,6 +17,7 @@
 #include <sys/sysctl.h>
 #include <errno.h>
 #include <libproc.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,13 +29,14 @@
 #include <mach/vm_prot.h>
 #include <sys/param.h>
 #include <sys/mount.h>
+#include <sys/resource.h>
 #include <sys/proc_info.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 
 static void usage(void)
 {
-    fprintf(stderr, "usage: hao [-v|-vv] [--interp] [--stats] [--allow-unsigned] [--arm-app|--hosted-app] [--check-only] [--no-keychain-ui] [--] PROGRAM [ARGS...]\n"
+    fprintf(stderr, "usage: hao [-v|-vv] [--interp] [--stats] [--allow-unsigned] [--arm-app|--hosted-app|--arm-cli] [--check-only] [--no-keychain-ui] [--] PROGRAM [ARGS...]\n"
                     "       hao --aot [--check | --mapped-input] [--cache DIR] [--cpu=baseline|host|HEX] [--] [FILE|FOLDER...] | hao --aot --auto\n"
                     "       hao --defs-check [--no-owner-check] FILE | hao --defs-formats\n"
                     "(internal: use `hao run` / `hao aot`)\n");
@@ -242,6 +244,51 @@ static int self_path(char *out, size_t n)
     if (_NSGetExecutablePath(raw, &sz) != 0) return -1;
     if (!realpath(raw, out)) snprintf(out, n, "%s", raw);
     return 0;
+}
+
+/* The foreground process only waits for the short launcher. Its worker
+ * runs independently so an app can exit or wait for its own children while
+ * translation is in progress. No launcher or worker inherits guest fds. */
+static int spawn_aot_worker(pid_t *pid, const char *mode, const char *path)
+{
+    char self[PROC_PIDPATHINFO_MAXSIZE], cache[sizeof hao_opt.cache + sizeof "HAO_CACHE="];
+    /* The guest-facing executable path now names the translated binary. */
+    if (proc_pidpath(getpid(), self, sizeof self) <= 0) return errno ? errno : ENOENT;
+    snprintf(cache, sizeof cache, "HAO_CACHE=%s", hao_opt.cache);
+    char *env[] = {cache, NULL};
+    char *args[] = {self, (char *)mode, (char *)path, NULL};
+    posix_spawnattr_t attr;
+    if (posix_spawnattr_init(&attr) != 0) return -1;
+    posix_spawn_file_actions_t files;
+    int rc = posix_spawn_file_actions_init(&files);
+    if (rc == 0) {
+        rc = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT);
+        if (rc == 0) rc = posix_spawn_file_actions_addopen(&files, 0, "/dev/null", O_RDONLY, 0);
+        if (rc == 0) rc = posix_spawn_file_actions_addopen(&files, 1, "/dev/null", O_WRONLY, 0);
+        if (rc == 0) rc = posix_spawn_file_actions_addopen(&files, 2, "/dev/null", O_WRONLY, 0);
+        if (rc == 0) rc = posix_spawn(pid, self, &files, &attr, args, env);
+        posix_spawn_file_actions_destroy(&files);
+    }
+    posix_spawnattr_destroy(&attr);
+    return rc;
+}
+
+static int warm_app_aot_main(const char *mode, const char *path)
+{
+    hao_opts_init(NULL);
+    if (hao_env_tier() != HAO_ENV_OPEN || geteuid() < 501) return 0;
+    if (!strcmp(mode, "--warm-app-aot-launcher")) {
+        pid_t child;
+        return spawn_aot_worker(&child, "--warm-app-aot-worker", path) != 0;
+    }
+
+    (void)setpriority(PRIO_DARWIN_PROCESS, 0, PRIO_DARWIN_BG);
+    (void)setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS, IOPOL_THROTTLE);
+    /* Allow the foreground launch to finish before competing for resources. */
+    sleep(1);
+    signal(SIGALRM, SIG_DFL);
+    alarm(60);
+    return hao_aot_warm_app(path) != 0;
 }
 
 /* PATH made absolute as dyld makes the main executable's path (what native
@@ -883,6 +930,26 @@ static bool cli_app_injected(char **envp)
     return false;
 }
 
+/* ArmBridge keeps the preflight descriptor open across both execs. A path
+ * replacement must fail rather than load a different file. */
+static int cli_take_arm_fd(const char *path)
+{
+    const char *value = getenv("HAO_ARM_CLI_FD");
+    char *end = NULL;
+    errno = 0;
+    long number = value ? strtol(value, &end, 10) : -1;
+    int fd = !errno && number >= 3 && number <= INT_MAX && end && !*end ? (int)number : -1;
+    unsetenv("HAO_ARM_CLI_FD");
+    if (fd < 0) return -1;
+
+    int flags = fcntl(fd, F_GETFL);
+    struct stat st;
+    if (flags < 0 || (flags & O_ACCMODE) != O_RDONLY || fstat(fd, &st) ||
+        !S_ISREG(st.st_mode) || !names_vnode(path, st.st_dev, st.st_ino) ||
+        fcntl(fd, F_SETFD, FD_CLOEXEC)) return -1;
+    return fd;
+}
+
 /*
  * CLI / kext-launcher form: hao [opts] PROGRAM ARGS...
  * The process is hao, so it re-execs itself with the guest's argv and the
@@ -950,6 +1017,8 @@ int hao_cli_main(int argc, char **argv, char **envp)
     }
     if (!path) {
         if (argc >= 2 && !strcmp(argv[1], "--aot")) return aot_main(argc, argv);
+        if (argc == 3 && (!strcmp(argv[1], "--warm-app-aot-launcher") || !strcmp(argv[1], "--warm-app-aot-worker")))
+            return warm_app_aot_main(argv[1], argv[2]);
         if (argc >= 2 && (!strcmp(argv[1], "--defs-check") || !strcmp(argv[1], "--defs-formats")))
             return hao_defs_check_main(argc, argv);
         /* The options go to stage 2 as letters (v, V, i, s, u, as in
@@ -959,7 +1028,7 @@ int hao_cli_main(int argc, char **argv, char **envp)
          * (trust.c). HaoExec's "#! /usr/libexec/hao --" line makes the
          * routed file argv[i] after "--", so a file named like an option is
          * still the program. */
-        static const char letters[] = "vVisuahpk";
+        static const char letters[] = "vVisuahpkwc";
         bool on[sizeof letters - 1] = {false};
         int i = 1;
         for (; i < argc && argv[i][0] == '-'; i++) {
@@ -970,12 +1039,15 @@ int hao_cli_main(int argc, char **argv, char **envp)
             else if (!strcmp(argv[i], "--allow-unsigned")) on[4] = true;
             else if (!strcmp(argv[i], "--arm-app")) on[5] = true;
             else if (!strcmp(argv[i], "--hosted-app")) on[5] = on[6] = true;
+            else if (!strcmp(argv[i], "--arm-cli")) on[10] = true;
             else if (!strcmp(argv[i], "--check-only")) on[7] = true;
             else if (!strcmp(argv[i], "--no-keychain-ui")) on[8] = true;
+            else if (!strcmp(argv[i], "--warm-app-aot")) on[9] = true;
             else if (!strcmp(argv[i], "--")) { i++; break; }
             else usage();
         }
-        if (i >= argc || (on[8] && !on[5])) usage();
+        if (i >= argc || (on[8] && !on[5]) || (on[9] && (!on[5] || on[6])) ||
+            (on[10] && (on[4] || on[5]))) usage();
         if (on[5] && cli_app_injected(*_NSGetEnviron()))
             return refuse(argv[i], "--arm-app does not support DYLD environment overrides");
         char flags[sizeof letters] = "";
@@ -999,8 +1071,10 @@ int hao_cli_main(int argc, char **argv, char **envp)
     const char *cli_flags = routed ? NULL : getenv("HAO_EXEC_FLAGS");
     bool no_keychain_ui = cli_flags && strchr(cli_flags, 'k');
     bool check_only = cli_flags && strchr(cli_flags, 'p');
+    bool warm_aot = cli_flags && strchr(cli_flags, 'w');
     bool hosted = cli_flags && strchr(cli_flags, 'h');
     bool arm_app = hosted || (cli_flags && strchr(cli_flags, 'a'));
+    bool arm_cli = cli_flags && strchr(cli_flags, 'c');
     hao_opts_init_cli(getenv("HAO_FLAGS"), cli_flags);
     unsetenv("HAO_EXEC");
     unsetenv("HAO_EXEC_FLAGS");
@@ -1018,7 +1092,8 @@ int hao_cli_main(int argc, char **argv, char **envp)
      * the loader. */
     /* A routed exec: the kernel's own descriptor of the file it ran (HaoExec, include/hao/execfd.h), which a
      * sandbox that allows the exec but not reading the file does not stop; else the path. */
-    int fd = hao_exec_fd_take(guest_path);
+    int fd = arm_cli ? cli_take_arm_fd(guest_path) : hao_exec_fd_take(guest_path);
+    if (arm_cli && fd < 0) return refuse(guest_path, "ArmBridge CLI executable changed or was not verified");
     if (fd < 0) fd = open(guest_path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return refuse(guest_path, "open %s: %s", guest_path, strerror(errno));
     char app_root[1024] = "";
@@ -1027,7 +1102,12 @@ int hao_cli_main(int argc, char **argv, char **envp)
                           cli_app_domain(fd, guest_path, app_root);
         if (why) { close(fd); return refuse(guest_path, "%s", why); }
     }
-    if ((hosted ? hao_guest_sig_enforce_hosted(fd, guest_path) :
+    if (arm_cli && (arm_app || cli_app_injected(*_NSGetEnviron()))) {
+        close(fd);
+        return refuse(guest_path, "ArmBridge CLI does not support app hosting or DYLD environment overrides");
+    }
+    if ((arm_cli ? hao_guest_sig_enforce_cli(fd, guest_path) :
+         hosted ? hao_guest_sig_enforce_hosted(fd, guest_path) :
          arm_app ? hao_guest_sig_enforce_app(fd, guest_path) : hao_guest_sig_enforce(fd, guest_path)) != 0) {
         close(fd);
         return 126;
@@ -1038,6 +1118,8 @@ int hao_cli_main(int argc, char **argv, char **envp)
     }
     // Installation preflight ends before the loader or any guest code runs.
     if (check_only) { close(fd); return 0; }
+    hao_aot_app_enabled = arm_app && !hosted && warm_aot &&
+                          !hao_aot_system_only && hao_env_tier() == HAO_ENV_OPEN && geteuid() >= 501;
     /* HaoExec's interpreter route discards the caller's argv[0]. An
      * instrumented parent carries it as untrusted argument data, bound to
      * the file actually opened here. It never chooses the guest or relaxes
@@ -1064,7 +1146,7 @@ int hao_cli_main(int argc, char **argv, char **envp)
     base = strrchr(base, '/') ? strrchr(base, '/') + 1 : base;
     int procname[2] = {CTL_KERN, KERN_PROCNAME};
     sysctl(procname, 2, NULL, NULL, (void *)base, strlen(base));
-    return run_guest(guest_path, fd, NULL, NULL, HAO_ENTRY_CLI, argc, argv, envp);
+    return run_guest(guest_path, fd, NULL, NULL, HAO_ENTRY_CLI, argc, argv, arm_cli ? *_NSGetEnviron() : envp);
 }
 
 
@@ -1425,6 +1507,20 @@ static int run_guest(const char *path, int fd, hao_slice *mapped, const char *ma
         fprintf(stderr, "hao: native dependency changed during guest initialization\n");
         return 126;
     }
+    if (hao_aot_app_enabled && (img->aot_state == HAO_AOT_STATE_NONE || img->aot_state == HAO_AOT_STATE_REJECTED)) {
+        pid_t launcher;
+        int spawned = spawn_aot_worker(&launcher, "--warm-app-aot-launcher", real);
+        if (spawned == 0) {
+            int result;
+            pid_t waited;
+            do { waited = waitpid(launcher, &result, 0); } while (waited < 0 && errno == EINTR);
+            if (waited > 0 && result && hao_verbose) fprintf(stderr, "hao: AOT launcher did not start a worker\n");
+        } else if (hao_verbose) {
+            fprintf(stderr, "hao: cannot start AOT launcher: %s\n", strerror(spawned));
+        }
+    }
+    extern void hao_app_dock_icon(const char *guest);
+    if (hao_app_domain_root[0]) hao_app_dock_icon(real);
     hao_phase("main");
     uint64_t args[4] = {(uint64_t)argc, (uint64_t)(uintptr_t)argv, (uint64_t)(uintptr_t)envp, (uint64_t)(uintptr_t)g_apple};
     uint64_t rc = hao_call_guest(hao_current(), img->entry, args, 4);

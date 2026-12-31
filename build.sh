@@ -20,10 +20,19 @@ flags=(-target x86_64-apple-macos26.0 -O2 -fobjc-arc -Wall -Wextra -Wno-unused-f
 clang "${flags[@]}" Sources/Install.m -o build/bin/armbridge
 clang "${flags[@]}" -framework CoreServices Sources/Watch.m -o build/bin/armbridge-watch
 clang "${flags[@]}" -framework AppKit Sources/Host.m -o build/bin/ArmBridgeHost
-for name in armbridge armbridge-watch ArmBridgeHost; do
+clang "${flags[@]}" Sources/CLI.m -o build/bin/armbridge-run
+clang "${flags[@]}" Sources/XPCMain.m -o build/bin/ArmBridgeXPC
+cp Tools/unpack.py build/bin/unpack.py
+for name in armbridge armbridge-watch armbridge-run ArmBridgeHost ArmBridgeXPC; do
   codesign --force --sign - --timestamp=none "build/bin/$name"
 done
-for binary in build/bin/{armbridge,armbridge-watch,ArmBridgeHost,hao,*.dylib}; do
+for binary in build/bin/{armbridge,armbridge-watch,armbridge-run,ArmBridgeHost,ArmBridgeXPC,hao,*.dylib}; do
   codesign --verify --strict "$binary"
 done
+service=build/ArmBridge.service
+mkdir -p "$service/Contents/MacOS"
+cp Sources/FinderService.plist "$service/Contents/Info.plist"
+clang "${flags[@]}" -framework AppKit Sources/FinderService.m -o "$service/Contents/MacOS/ArmBridgeService"
+codesign --force --sign - --timestamp=none "$service"
+codesign --verify --strict --deep "$service"
 echo "Ready: $PWD/build/bin/armbridge"

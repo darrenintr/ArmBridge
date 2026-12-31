@@ -88,8 +88,8 @@ def check_cask(cask):
             not apps[0].endswith(".app") or apps[0].startswith(".") or not apps[0].isprintable()):
         raise Unsupported("套件必須只含一個頂層 .app。")
     url = urlsplit(cask["url"])
-    if url.scheme != "https" or not url.hostname or not url.path.lower().endswith(".dmg"):
-        raise Unsupported("目前只支援直接提供 HTTPS DMG 的 ARM 套件。")
+    if url.scheme != "https" or not url.hostname or not url.path.lower().endswith((".dmg", ".zip")):
+        raise Unsupported("目前只支援直接提供 HTTPS DMG 或 ZIP 的 ARM 套件。")
     if cask.get("sha256") != "no_check" and not DIGEST.fullmatch(cask.get("sha256") or ""):
         raise Unsupported("套件摘要格式無效。")
     return apps[0]
@@ -105,11 +105,11 @@ def fetch(cask, directory):
         raise Unsupported("Homebrew 沒有傳回唯一的套件檔案。")
     source = files[0]
     if (source.parent.resolve() != cache.resolve() / "downloads" or source.is_symlink() or
-            not source.is_file() or source.suffix.lower() != ".dmg"):
+            not source.is_file() or source.suffix.lower() != Path(urlsplit(cask["url"]).path).suffix.lower()):
         raise Unsupported("Homebrew 傳回的下載路徑不符合預期。")
-    # Verify the same private snapshot we pass to the read-only DMG installer.
+    # Verify the same private snapshot we pass to the archive installer.
     # Preserve macOS quarantine and force download assessment independently.
-    image = directory / "Package.dmg"
+    image = directory / ("Package" + source.suffix.lower())
     subprocess.run(["/bin/cp", "-p", source, image], check=True)
     if cask["sha256"] != "no_check":
         digest = hashlib.sha256()

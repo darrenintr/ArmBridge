@@ -1133,6 +1133,20 @@ static uint16_t enum_fn_regs(const char *gname)
     return 0;
 }
 
+/* For these C leaf APIs the two ABIs agree on integer/pointer arguments
+ * and a single GP return. Require the actual native symbol address too:
+ * a different library can export the same name with different semantics.
+ * No callbacks, aggregates, vectors, stdarg, or pointer-to-code conversion. */
+static bool memory_leaf(uint64_t address, const char *symbol)
+{
+    if (symbol[0] != '_' || (symbol[1] != 'm' && symbol[1] != 's')) return false;
+#define LEAF(fn) if (address == (uint64_t)(uintptr_t)&fn && !strcmp(symbol, "_" #fn)) return true
+    LEAF(memcmp); LEAF(memmove); LEAF(memcpy); LEAF(memset); LEAF(memchr);
+    LEAF(strlen); LEAF(strcmp); LEAF(strncmp); LEAF(strchr); LEAF(strrchr);
+#undef LEAF
+    return false;
+}
+
 static void make_plan(hao_plan *p, uint64_t native, const char *gname, const hao_if_view *v, const hao_if_rec *r, int tsrc,
                       char tkind, const char *tenc)
 {
@@ -1149,7 +1163,13 @@ static void make_plan(hao_plan *p, uint64_t native, const char *gname, const hao
     uint64_t gh = 0, nh = 0;
     bool thunk = r && (r->flags & HAO_IFR_THUNK) && !hao_opt.no_thunks && hao_thunks_pair(v->str + r->thunk, &gh, &nh);
     if (r && (r->flags & HAO_IFR_THUNK) && !thunk) __atomic_fetch_add(&st_thunk_missing, 1, __ATOMIC_RELAXED);
-    if (!tsrc && hao_swift_fixed_abi(gname)) {
+    if (!tsrc && !r && memory_leaf(native, gname)) {
+        p->cls = HAO_BR_EXACT;
+        p->src = HAO_BRS_SIGDB;
+        p->flags |= HAO_PLAN_MASKED;
+        p->argmask = 0;
+        p->raw = 1;
+    } else if (!tsrc && hao_swift_fixed_abi(gname)) {
         /* before the unit: a unit's argument mask for these may mark the caller's own
          * address as code, and a thunk in its place breaks the comparison */
         p->cls = HAO_BR_EXACT;
@@ -1216,6 +1236,11 @@ static void make_plan(hao_plan *p, uint64_t native, const char *gname, const hao
      * swifttailcc callee pops its own area (no repack, as for kind K). */
     if (p->cls == HAO_BR_UNKNOWN && !p->kind && !(p->flags & HAO_PLAN_SWIFTASYNC) && gname && !strncmp(gname, "_$s", 3))
         p->kind = HAO_KIND_SITEPACK;
+    if (!r && p->cls == HAO_BR_UNKNOWN && p->kind == HAO_KIND_SITEPACK &&
+        !(p->flags & (HAO_PLAN_SWIFTASYNC | HAO_PLAN_ASYNCARG)) && hao_swift_static_getter(gname)) {
+        p->flags |= HAO_PLAN_MASKED;
+        p->argmask = 0;
+    }
 }
 
 /* The compiled-in sources by guest import name (interpose.c tables, then a
@@ -1539,7 +1564,7 @@ static const hao_plan *publish(const hao_plan *tmp, const char *name)
 {
     const hao_plan *r;
     L();
-    bool share = tmp->cls == HAO_BR_UNKNOWN && (!tmp->kind || tmp->kind == HAO_KIND_SITEPACK) && !hao_bridge_counting &&
+    bool share = tmp->cls == HAO_BR_UNKNOWN && !(tmp->flags & HAO_PLAN_MASKED) && (!tmp->kind || tmp->kind == HAO_KIND_SITEPACK) && !hao_bridge_counting &&
                  !tmp->why && !tmp->redirect && !tmp->swift_enum && !tmp->swiftcall &&
                  !(tmp->flags & (HAO_PLAN_SWIFTASYNC | HAO_PLAN_ASYNCARG | HAO_PLAN_GENRESULT | HAO_PLAN_VIEWSELF | HAO_PLAN_PROBE)) &&
                  tmp->swiftfn == (tmp->kind == HAO_KIND_SITEPACK);

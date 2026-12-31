@@ -66,7 +66,7 @@ RT += src/metacount.c src/leaf.c src/swmd_runtime.c src/swmd_admit.c src/swmd_re
 RT += src/aot_mapped_vm.c src/ioreg.c src/ids.c src/aot_use.c src/hostcpu.c src/defs.c src/machthread.c src/apilayout.c
 RT += src/swiftvalue/Recipe.c src/swiftvalue/Enum.c src/swiftvalue/Common.c src/swiftvalue/Aggregate.c
 RT += src/swiftvalue/NativeLeaf.c src/swiftvalue/Tables.c src/swiftvalue/Facts.c
-RT_O := $(patsubst src/%.c,$(B)/%.o,$(RT)) $(B)/bridge_x86_64.o
+RT_O := $(patsubst src/%.c,$(B)/%.o,$(RT)) $(B)/bridge_x86_64.o $(B)/dock_icon.o
 
 # libhao.dylib holds the runtime; hao (CLI, kext launcher) and hao-stub (the
 # x86_64 slice tools/hao-embed adds to arm64e-only programs) are front ends.
@@ -107,6 +107,9 @@ $(B)/libhao_swift_compat.dylib: src/swift_compat.swift $(MIN_STAMP)
 NO_TLV = @if otool -l $@ | grep -q __thread_vars; then \
 	echo "$@: has thread-local variables (__thread_vars); use a pthread key (src/macho.c, last_code_img)" >&2; \
 	rm -f $@; exit 1; fi
+
+$(B)/dock_icon.o: src/dock_icon.m $(MIN_STAMP)
+	$(CC) $(ARCH) $(REPRO) -O2 $(WARN) -fno-objc-arc -c $< -o $@
 
 $(B)/libhao.dylib: $(RT_O) $(B)/libhaocore.a
 	$(CC) $(ARCH) -dynamiclib -install_name @rpath/libhao.dylib $(OSO) -o $@ $(RT_O) $(B)/libhaocore.a -lobjc -lffi

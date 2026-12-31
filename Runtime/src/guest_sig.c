@@ -81,6 +81,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <mach-o/loader.h>
 #include <mach/machine.h>
 #include <stdarg.h>
@@ -88,8 +89,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -617,6 +620,56 @@ static void sig_refuse(FILE *f, const char *path, const char *fmt, ...)
     hao_refusal_record("startup", path, line);
 }
 
+static bool cli_has_quarantine(int fd, const char *path)
+{
+    struct statfs fs;
+    if (fstatfs(fd, &fs) || (fs.f_flags & MNT_QUARANTINE)) return true;
+    if (fgetxattr(fd, "com.apple.quarantine", NULL, 0, 0, 0) >= 0 ||
+        (errno != ENOATTR && errno != ENOTSUP)) return true;
+
+    char parent[PATH_MAX];
+    if (strlcpy(parent, path, sizeof parent) >= sizeof parent) return true;
+    for (char *slash; (slash = strrchr(parent, '/')) && slash != parent;) {
+        *slash = '\0';
+        if (getxattr(parent, "com.apple.quarantine", NULL, 0, 0, XATTR_NOFOLLOW) >= 0 ||
+            (errno != ENOATTR && errno != ENOTSUP)) return true;
+    }
+    return false;
+}
+
+static bool cli_unsandboxed(void)
+{
+    /* The process-exec rule cannot be queried for a path. Decline every
+     * sandboxed caller rather than ask Seatbelt to execute only the host. */
+    int (*check)(pid_t, const char *, int, ...) = dlsym(RTLD_DEFAULT, "sandbox_check");
+    return check && check(getpid(), NULL, 0) == 0;
+}
+
+static bool cli_macos_executable(const hao_slice *sl)
+{
+    if (sl->filetype != MH_EXECUTE) return false;
+    bool macos = false;
+    for (const uint8_t *p = sl->cmds; p < sl->cmds + sl->sizeofcmds;) {
+        const struct load_command *lc = (const void *)p;
+        if (lc->cmd == LC_BUILD_VERSION) {
+            const struct build_version_command *version = (const void *)p;
+            if (macos || lc->cmdsize < sizeof *version || version->platform != PLATFORM_MACOS) return false;
+            macos = true;
+        } else if (lc->cmd == LC_VERSION_MIN_MACOSX) {
+            if (macos || lc->cmdsize != sizeof(struct version_min_command)) return false;
+            macos = true;
+        } else if (lc->cmd == LC_VERSION_MIN_IPHONEOS || lc->cmd == LC_VERSION_MIN_TVOS ||
+                   lc->cmd == LC_VERSION_MIN_WATCHOS || lc->cmd == LC_ENCRYPTION_INFO) {
+            return false;
+        } else if (lc->cmd == LC_ENCRYPTION_INFO_64) {
+            const struct encryption_info_command_64 *encryption = (const void *)p;
+            if (lc->cmdsize != sizeof *encryption || encryption->cryptid) return false;
+        }
+        p += lc->cmdsize;
+    }
+    return macos;
+}
+
 /* The policy for the file open on fd, which the caller then hands to the
  * loader (hao_load_main_image). The slice is taken once here (hao_slice:
  * read into memory, unless only root can change the file) and left for the
@@ -624,7 +677,7 @@ static void sig_refuse(FILE *f, const char *path, const char *fmt, ...)
  * runs, whatever happens to the file meanwhile. path names the file in
  * diagnostics and is what Security.framework opens (sec_verdict).
  * 0: run it; -1: refused (diagnostic printed). */
-static int guest_sig_enforce(int fd, const char *path, bool app, bool hosted)
+static int guest_sig_enforce(int fd, const char *path, bool app, bool hosted, bool cli)
 {
     FILE *f = HAO_DIAG;
     double t0 = now_us();
@@ -633,9 +686,19 @@ static int guest_sig_enforce(int fd, const char *path, bool app, bool hosted)
         sig_refuse(f, path, "%s: not a regular file", path);
         return -1;
     }
-    if (app && (getuid() == 0 || geteuid() == 0 || issetugid() ||
+    bool ordinary = app || cli;
+    if (ordinary && (getuid() == 0 || geteuid() == 0 || issetugid() ||
                 getuid() != geteuid() || getgid() != getegid() || (st.st_mode & (S_ISUID | S_ISGID)))) {
-        sig_refuse(f, path, "untouched ARM app requires an unprivileged process and a non-set-ID executable");
+        sig_refuse(f, path, "%s requires an unprivileged process and a non-set-ID executable",
+                   cli ? "ArmBridge CLI" : "untouched ARM app");
+        return -1;
+    }
+    if (cli && !cli_unsandboxed()) {
+        sig_refuse(f, path, "%s: ArmBridge CLI cannot translate from a sandboxed process", path);
+        return -1;
+    }
+    if (cli && (access(path, X_OK) || cli_has_quarantine(fd, path))) {
+        sig_refuse(f, path, "%s: ArmBridge CLI requires execution permission and an unquarantined file", path);
         return -1;
     }
     /* setuid/setgid cannot be honoured here: the kernel exec'd hao (and
@@ -656,9 +719,15 @@ static int guest_sig_enforce(int fd, const char *path, bool app, bool hosted)
         rc = -1;
         goto out;
     }
+    if (cli && !cli_macos_executable(sl)) {
+        snprintf(why, sizeof why, "ArmBridge CLI requires an unencrypted macOS executable");
+        rc = -1;
+        goto out;
+    }
     if (!sl->sig_size) {
-        if (app || !hao_opt.allow_unsigned) {
-            snprintf(why, sizeof why, "%s", app ? "untouched ARM app must be code signed, even with --allow-unsigned" :
+        if (ordinary || !hao_opt.allow_unsigned) {
+            snprintf(why, sizeof why, "%s", cli ? "ArmBridge CLI executable must be code signed" :
+                     app ? "untouched ARM app must be code signed, even with --allow-unsigned" :
                      "not code signed (arm64 code must be signed; `hao --allow-unsigned` runs it anyway)");
             rc = -1;
         } else if (hao_opt.verbose) {
@@ -674,7 +743,7 @@ static int guest_sig_enforce(int fd, const char *path, bool app, bool hosted)
         goto out;
     }
     const hao_codesig s = sl->sig;
-    if (app) {
+    if (ordinary) {
         /* Only ordinary signed code. A valid signature is not permission to
          * impersonate its publisher, apply entitlements or drop constraints. */
         if (hosted) {
@@ -685,7 +754,8 @@ static int guest_sig_enforce(int fd, const char *path, bool app, bool hosted)
                 goto out;
             }
         } else if (s.platform || s.ents || s.der_ents || s.constrained || (s.flags & ~(CS_ADHOC_ | 0x20000u))) {
-            snprintf(why, sizeof why, "untouched ARM app cannot preserve entitlements, constraints or signing policy");
+            snprintf(why, sizeof why, "%s cannot preserve entitlements, constraints or signing policy",
+                     cli ? "ArmBridge CLI" : "untouched ARM app");
             rc = -1;
             goto out;
         }
@@ -693,7 +763,8 @@ static int guest_sig_enforce(int fd, const char *path, bool app, bool hosted)
             const struct load_command *lc = (const void *)p;
             if (lc->cmd == LC_DYLD_ENVIRONMENT ||
                 (lc->cmd == LC_SEGMENT_64 && !strncmp(((const struct segment_command_64 *)lc)->segname, "__RESTRICT", 16))) {
-                snprintf(why, sizeof why, "untouched ARM app cannot preserve restricted or injected startup");
+                snprintf(why, sizeof why, "%s cannot preserve restricted or injected startup",
+                         cli ? "ArmBridge CLI" : "untouched ARM app");
                 rc = -1;
                 goto out;
             }
@@ -753,7 +824,10 @@ static int guest_sig_enforce(int fd, const char *path, bool app, bool hosted)
     }
     if (s.ents && s.ents_len > 8) foreign = hao_entitlements_foreign((const char *)s.ents + 8, s.ents_len - 8);
     else if (s.der_ents) foreign = true;           /* DER only: claims entitlements hao cannot read */
-    if (foreign && !apple && !hosted) {
+    if (cli && apple) {
+        snprintf(why, sizeof why, "ArmBridge CLI cannot preserve Apple platform identity");
+        rc = -1;
+    } else if (foreign && !apple && !hosted) {
         snprintf(why, sizeof why, "%s signature (%s) claims entitlements hao cannot grant; embed it with tools/hao-embed",
                  s.flags & CS_ADHOC_ ? "ad hoc" : "non-Apple", s.ident);
         rc = -1;
@@ -777,17 +851,22 @@ out:
 
 int hao_guest_sig_enforce(int fd, const char *path)
 {
-    return guest_sig_enforce(fd, path, false, false);
+    return guest_sig_enforce(fd, path, false, false, false);
 }
 
 int hao_guest_sig_enforce_app(int fd, const char *path)
 {
-    return guest_sig_enforce(fd, path, true, false);
+    return guest_sig_enforce(fd, path, true, false, false);
 }
 
 int hao_guest_sig_enforce_hosted(int fd, const char *path)
 {
-    return guest_sig_enforce(fd, path, true, true);
+    return guest_sig_enforce(fd, path, true, true, false);
+}
+
+int hao_guest_sig_enforce_cli(int fd, const char *path)
+{
+    return guest_sig_enforce(fd, path, false, false, true);
 }
 
 /* ----------------------------------------- guest libraries (libval.c) */
