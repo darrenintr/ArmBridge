@@ -11,6 +11,7 @@ export TMPDIR="$scratch/"
 export CLANG_MODULE_CACHE_PATH="$scratch/modules"
 Tests/Inspect.sh
 Tests/Integration.sh
+Tests/Brew.sh
 Tests/Formats.sh
 Tests/NativePlugin.sh
 Tests/KeychainUI.sh

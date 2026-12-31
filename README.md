@@ -14,6 +14,43 @@
 
 啟動服務時，已存在的項目只作比對基準。已有的安裝包可以移出再放回 Install，或用下方指令安裝。Downloads 不會自動處理。含 Intel 切片的通用程式及純 Intel 程式由系統直接執行。
 
+## 從終端用 Homebrew 安裝
+
+本機已啟用這個選項。每次安裝一個 App，等終端印出路徑後，就能在 Finder 雙擊圖示或拖到 Dock。也可以用 `open` 打開包含所有相容版的資料夾。
+
+```sh
+brew install --cask speedcrunch
+brew install --cask google-gemini
+open "$HOME/Applications/ArmBridge"
+```
+
+Google 的 Gemini 套件名是 `google-gemini`。`gemini` 是另一個開發者的磁碟清理工具。沒有同名公式時也可以用 `brew install speedcrunch`。
+
+**如何判斷誰負責安裝**
+
+- ArmBridge 的 `brew` 入口只處理 Intel Mac 上的單一 `install` 或 `reinstall`，可帶 `--cask`。它先讀取 Homebrew 的套件資料。純命令列公式、Intel 或 Universal 軟件、已由 Homebrew 管理的套件、第三方 tap、多套件指令及其他選項交回 Homebrew。命令列工具通常沒有可雙擊的 App 圖示。
+- 若 Homebrew 官方 cask 標明僅支援 ARM64，且提供單一頂層 App 的 HTTPS DMG，入口會執行 `brew fetch --cask --arch=arm`。有固定 SHA-256 時再次比對下載副本。接著 ArmBridge 唯讀掛載映像、核對檔名和實際架構，並要求 macOS 驗證簽章和評估下載來源。沒有固定摘要的 `no_check` 套件仍須通過 macOS 評估。安裝不會自動啟動取得的程式。
+- 由 ArmBridge 安裝的相容版在 `~/Applications/ArmBridge`，可用 `./Tools/status.sh` 檢查。因為是 Homebrew 下載、ArmBridge 安裝，這些 App 不會出現在 `brew list`，也不由 `brew upgrade` 更新。重新執行原安裝指令可核對或更新，移除時將該相容版放入垃圾桶即可。
+- 目前這條下載路徑不處理 ZIP、PKG、額外依賴、安裝腳本、附帶命令列工具或背景服務的套件。已解壓的單一 App 可以放進 Install。能通過架構檢查不保證所有功能可用。
+
+### 在另一部 Intel Mac 啟用
+
+先完成下方的建置及 `./Tools/enable.sh`。Homebrew 整合需要 Xcode 的 `/usr/bin/python3`，以及 `~/.local/homebrew/bin/brew`。以下是這次驗證的使用者目錄配置。若該目錄已經裝有 Homebrew，就跳過 clone 和 checkout。已有其他 Homebrew 安裝時，請先確認路徑，避免建立重複安裝。
+
+```sh
+git clone --filter=blob:none --no-checkout https://github.com/Homebrew/brew.git "$HOME/.local/homebrew"
+git -C "$HOME/.local/homebrew" checkout 7.0.25
+"$HOME/.local/homebrew/bin/brew" config
+./Tools/enable-brew.sh
+export PATH="$HOME/.local/bin:$HOME/.local/homebrew/bin:$HOME/.local/homebrew/sbin:$PATH"
+command -v brew
+brew --version
+```
+
+要讓新終端沿用設定，可將上面的 `export PATH` 一行放入 `~/.zprofile`。確認 `command -v brew` 指向 `~/.local/bin/brew`。程式不會覆寫其他工具建立的同名檔案。要單次直接使用原版 Homebrew，可執行 `~/.local/homebrew/bin/brew`。要關閉自動分流，執行 `./Tools/enable-brew.sh --disable`，原版 Homebrew 和已裝好的 App 仍會保留。這個開關與檔案監察服務獨立。
+
+這是 Intel Mac 的實驗性配置。Homebrew 將 Intel macOS 列為 [Tier 3](https://docs.brew.sh/Support-Tiers#tier-3)，自訂路徑也可能無法使用部分預編譯套件。參見 [Homebrew 安裝說明](https://docs.brew.sh/Installation) 和 [brew fetch 說明](https://docs.brew.sh/Manpage#fetch-options-formulacask-)。
+
 ## 安裝範圍
 
 | 輸入 | 處理方式 |
@@ -61,7 +98,7 @@
 
 執行 `./Tools/disable.sh` 會卸載個人 LaunchAgent 並移除對應 plist。已安裝的程式、Install 內的原件和工具會保留。可用 `./Tools/enable.sh` 恢復。兩者都毋須重新啟動。
 
-如需完整移除，先停用，然後在 Finder 檢查並移走要保留的原檔，再刪除不需要的相容版及 `~/Library/Application Support/ArmBridge`。本專案不會自動刪除應用程式個人資料。
+如需完整移除，先停用檔案監察和已啟用的 Homebrew 分流，然後在 Finder 檢查並移走要保留的原檔，再刪除不需要的相容版及 `~/Library/Application Support/ArmBridge`。本專案不會自動刪除應用程式個人資料。
 
 ## 原始碼
 

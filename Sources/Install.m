@@ -248,15 +248,23 @@ int main(int argc, char **argv) {
     @autoreleasepool {
         NSArray<NSString *> *args = NSProcessInfo.processInfo.arguments;
         if (argc < 3 || !([args[1] isEqual:@"inspect"] || [args[1] isEqual:@"install"])) {
-            fprintf(stderr, "armbridge inspect APP|DMG\narmbridge install APP|DMG [--destination DIR] [--automatic] [--no-keychain-ui|--default-keychain-ui]\n");
+            fprintf(stderr, "armbridge inspect APP|DMG\narmbridge install APP|DMG [--destination DIR] [--automatic] [--downloaded] [--expect-app NAME.app] [--no-keychain-ui|--default-keychain-ui]\n");
             return EX_USAGE;
         }
         BOOL inspect = [args[1] isEqual:@"inspect"], automatic = NO;
+        BOOL downloaded = NO;
+        NSString *expectedApp = nil;
         NSNumber *keychainPolicy = nil;
         NSString *path = @"~/Applications/ArmBridge";
         for (int i = 3; i < argc; i++) {
             if ([args[i] isEqual:@"--destination"] && i+1 < argc) path = args[++i];
             else if ([args[i] isEqual:@"--automatic"]) automatic = YES;
+            else if (!inspect && [args[i] isEqual:@"--downloaded"]) downloaded = YES;
+            else if (!inspect && !expectedApp && [args[i] isEqual:@"--expect-app"] && i+1 < argc) {
+                expectedApp = args[++i];
+                if (![expectedApp isEqual:expectedApp.lastPathComponent] || ![expectedApp.pathExtension.lowercaseString isEqual:@"app"])
+                    return fail(@"預期的程式名稱必須為單一 .app 檔名。", EX_USAGE);
+            }
             else if (!inspect && !keychainPolicy && [args[i] isEqual:@"--no-keychain-ui"]) keychainPolicy = @YES;
             else if (!inspect && !keychainPolicy && [args[i] isEqual:@"--default-keychain-ui"]) keychainPolicy = @NO;
             else return fail(@"參數無效。", EX_USAGE);
@@ -265,10 +273,14 @@ int main(int argc, char **argv) {
         NSURL *source = [NSURL fileURLWithPath:args[2].stringByExpandingTildeInPath];
         NSURL *dest = [NSURL fileURLWithPath:path.stringByExpandingTildeInPath isDirectory:YES];
         int (^visit)(NSURL *, BOOL) = ^int(NSURL *app, BOOL quarantine) {
+            if (expectedApp && ![app.lastPathComponent isEqual:expectedApp])
+                return fail(@"安裝包內的程式名稱和套件說明不符。", EX_DATAERR);
             Target *t = [[Target alloc] initWithURL:app];
             if (inspect) { report(t.summary); return t.valid ? 0 : EX_DATAERR; }
             if (!t.valid) return fail(t.message, automatic ? EX_TEMPFAIL : EX_DATAERR);
-            return install(t, dest, quarantine, automatic, keychainPolicy);
+            if (expectedApp && t.native)
+                return fail(@"套件含有原生 Intel 版本，請使用 Homebrew 原生安裝。", EX_DATAERR);
+            return install(t, dest, downloaded || quarantine, automatic, keychainPolicy);
         };
         if ([source.pathExtension.lowercaseString isEqual:@"dmg"]) {
             NSError *error = nil;

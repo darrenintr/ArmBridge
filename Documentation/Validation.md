@@ -48,3 +48,19 @@
 | 自動化 | 複製完成判定、更名、重試、更新、忽略目錄外 DMG、服務啟用與停用。實機曾停用服務，已安裝的 Demo 仍能通過測試，之後已重新啟用 |
 
 原本會在約 68 秒後發生的背景例外來自錯讀 Objective-C 可變參數。修正後獨立測試持續 175 秒，最後由監測器主動停止。相容層內沒有針對 Gemini 名稱或套件識別碼的分支。
+
+## 由 Homebrew 安裝的相容性測試
+
+在同一台 Intel Mac 上，使用 Homebrew 7.0.25 和 `~/.local/homebrew` 使用者目錄。沒有變更 Homebrew 原始碼或系統安全性設定。原版 Homebrew 在 Intel 上回報 SpeedCrunch 需要 ARM64，在放置 App 之前停止。因此，僅靠監察 Applications 資料夾不足以安裝這類套件。
+
+| 檢查 | 結果 |
+| --- | --- |
+| 終端路徑 | 以乾淨環境啟動 zsh 登入工作階段，`brew` 指向 `~/.local/bin/brew`，原版命令位於 `~/.local/homebrew/bin/brew` |
+| 首次安裝 | `brew install --cask speedcrunch` 下載 1.2.0。DMG 摘要符合清單，安裝至 `~/Applications/ArmBridge/SpeedCrunch.app` |
+| 簽章與架構 | 原件為 arm64，套件 ID 為 `org.speedcrunch`，Team ID 為 `LL3YR2LX39`。相容版入口為 x86_64，兩份套件均通過嚴格簽章核對。圖示已複製 |
+| 開啟與操作 | 使用 LaunchServices 開啟相容版，視窗顯示 SpeedCrunch。輸入 `23*17` 後按畫面的等號，介面和可存取性文字都顯示 `= 391` |
+| 重複安裝 | 全新 zsh 環境執行 `brew install speedcrunch` 也會自動選擇 ARM 路徑，原有相容版目錄的檔案識別值不變 |
+| 另一套 App | `brew install --cask google-gemini` 取得的 DMG 與先前使用者提供的版本逐位元組摘要相同。原有相容版目錄未被取代，主程式持續運行，`NoKeychainUI` 保留為 true |
+| 其他種類 | `brew install --dry-run tree` 由 Homebrew 處理。另用模擬套件測試一般公式、Intel 和 Universal cask 原樣轉交及拒絕不符合條件的安裝包 |
+
+共同的分流依據是 Homebrew 官方資料與實際套件檢查，沒有寫入已測程式的名稱或 ID 作為條件。這次實測不涵蓋任意終端安裝腳本、ARM 命令列執行檔、ZIP、PKG 或必須安裝系統服務的 App。這些套件的處理方式詳見 [使用說明](../README.md)。

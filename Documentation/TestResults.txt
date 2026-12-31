@@ -96,3 +96,17 @@ No new SecurityAgent observed. The test harness ended both processes with SIGTER
 Installed relaunch PID 15411, helper 15804: needsCookieExchange -> signedIn.
 New chat window, editable prompt and model selector were present without a sign-in dialog.
 No new SecurityAgent observed. Left the application open.
+
+2026-12-31 Homebrew, Intel macOS 26.7.4
+Homebrew 7.0.25 in ~/.local/homebrew
+Stock brew install --cask speedcrunch returned 1 due to arm64 hardware requirement.
+Adapter brew install --cask speedcrunch returned 0.
+SpeedCrunch 1.2.0 DMG SHA-256 63eec4217498234dd5bc240ec0c08a3359ede110e1af0afc7fc0d577921fc44c
+Guest org.speedcrunch arm64, team LL3YR2LX39, CDHash 7a9a989bfdbef7aeecd907b7eb21b22d80b363d8
+Installed x86_64 host and guest passed strict deep codesign checks. Downloaded=true.
+LaunchServices opened installed SpeedCrunch.app, PID 30666. Entered 23*17, clicked equals, observed 391.
+PASS: unqualified brew install speedcrunch preserved the existing app directory
+PASS: brew install --cask google-gemini preserved the existing app, PID 15411 and NoKeychainUI=true
+PASS: expected bundle name and mandatory macOS assessment for downloads
+PASS: all local tests
+PASS: 19 Homebrew routing and setup tests including rejection of postflight scripts

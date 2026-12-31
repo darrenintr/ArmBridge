@@ -98,6 +98,13 @@ expect_exit 0 "$tool" inspect "$image"
 expect_field route hao
 expect_field bundleID dev.local.TahoeARMDemo
 
+expect_exit 65 "$tool" install "$image" --expect-app Other.app --destination "$scratch/Unexpected"
+expect_exit 64 "$tool" install "$image" --expect-app ../Other.app --destination "$scratch/Unexpected"
+[[ ! -e "$scratch/Unexpected" ]] || fail 'unexpected app created a destination'
+expect_exit 65 "$tool" install "$fixture" --downloaded --expect-app 'ARM64 Demo.app' --destination "$scratch/Download"
+[[ ! -e "$scratch/Download" ]] || fail 'ad hoc local fixture accepted as a verified download'
+echo 'PASS: expected bundle name and mandatory macOS assessment for downloads'
+
 from_image="$scratch/From Image"
 install "$image" "$from_image" installed
 image_app="$from_image/ARM64 Demo.app"
