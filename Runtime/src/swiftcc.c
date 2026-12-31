@@ -3245,22 +3245,18 @@ int hao_swift_callee_stack_slots(uint64_t native)
     return u.nslots > 2 ? u.nslots - 2 : 0;
 }
 
-int hao_swift_sitepack(const hao_cpu *c, uint64_t native, uint16_t *off, uint8_t *width)
+/* Keep instruction decoding, diagnostics and scratch space off cache hits. */
+static __attribute__((noinline)) int sitepack_slow(const hao_cpu *c, const uint64_t key[2],
+                                                   const uint64_t *e, uint16_t *off, uint8_t *width)
 {
-    uint64_t lr = c->x[30], key[2] = {lr, native};
-    if (!lr || (lr & 3) || !native) return 0;
-    const uint64_t *e = hao_gmap_get(&sitepacks, key);
+    uint64_t lr = key[0], native = key[1];
     int n, reg;
     uint16_t o[HAO_SITEPACK_MAX];
     uint8_t w[HAO_SITEPACK_MAX];
     const char *why = NULL;
     if (e) {
-        uint64_t v = e[2];
-        unsigned li = (unsigned)(v >> 16);
-        n = (int)(v & 0xff);
-        reg = (int)((v >> 8) & 0xff);
-        if (n && li) for (int j = 0; j < n; j++) { o[j] = sitepack_layouts[li - 1].off[j]; w[j] = sitepack_layouts[li - 1].w[j]; }
-        else if (n) n = sitepack_scan(lr - 4, native, o, w, &why);   /* the layout table was full: read the site again */
+        reg = (int)((e[2] >> 8) & 0xff);
+        n = sitepack_scan(lr - 4, native, o, w, &why);   /* layout table was full */
     } else {
         reg = sitepack_call(lr - 4, native);
         bool called = reg >= 0;
@@ -3312,4 +3308,26 @@ int hao_swift_sitepack(const hao_cpu *c, uint64_t native, uint16_t *off, uint8_t
     memcpy(off, o, (size_t)n * sizeof *o);
     memcpy(width, w, (size_t)n);
     return n;
+}
+
+int hao_swift_sitepack(const hao_cpu *c, uint64_t native, uint16_t *off, uint8_t *width)
+{
+    uint64_t lr = c->x[30], key[2] = {lr, native};
+    if (!lr || (lr & 3) || !native) return 0;
+    const uint64_t *e = hao_gmap_get(&sitepacks, key);
+    if (e) {
+        uint64_t v = e[2];
+        int n = (int)(v & 0xff);
+        if (!n) return 0;
+        unsigned li = (unsigned)(v >> 16);
+        if (li) {
+            int reg = (int)((v >> 8) & 0xff);
+            if (reg != SITEPACK_DIRECT && untag(c->x[reg]) != untag(native)) return 0;
+            /* Layouts are immutable after hao_gmap_publish. */
+            memcpy(off, sitepack_layouts[li - 1].off, (size_t)n * sizeof *off);
+            memcpy(width, sitepack_layouts[li - 1].w, (size_t)n);
+            return n;
+        }
+    }
+    return sitepack_slow(c, key, e, off, width);
 }

@@ -11,6 +11,7 @@
 #include <dlfcn.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
+#include <nmmintrin.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -285,6 +286,18 @@ static inline bool maybe_object(uint64_t a, uint64_t lo, uint64_t hi)
     return __atomic_load_n(&object_bits[bit >> 6], __ATOMIC_ACQUIRE) >> (bit & 63) & 1;
 }
 
+/* The x86-64-v2 host compares two argument words at a time. Registered heap
+ * addresses are positive as signed words, so the signed comparisons also
+ * reject words with bit 63 set. The bitmap is still read for every candidate. */
+static inline unsigned object_address_mask(const uint64_t *args, __m128i lo, __m128i hi)
+{
+    __m128i values = _mm_loadu_si128((const __m128i_u *)args);
+    __m128i outside = _mm_or_si128(_mm_cmpgt_epi64(lo, values), _mm_cmpgt_epi64(values, hi));
+    __m128i unaligned = _mm_and_si128(values, _mm_set1_epi64x(7));
+    __m128i rejected = _mm_or_si128(outside, unaligned);
+    return (unsigned)_mm_movemask_pd(_mm_castsi128_pd(_mm_cmpeq_epi64(rejected, _mm_setzero_si128())));
+}
+
 /* Only for hao_plan.raw. Memory/string operations and the Swift runtime
  * entries in runtime_fixed take addresses or objects in x0/x1 at most.
  * Remaining operands are counts, byte values, flags or a diagnostic PC.
@@ -302,8 +315,23 @@ void hao_swift_objects_args(hao_thread *t)
 {
     if (!__atomic_load_n(&object_count, __ATOMIC_RELAXED)) return;
     uint64_t lo = __atomic_load_n(&object_min, __ATOMIC_ACQUIRE), hi = __atomic_load_n(&object_max, __ATOMIC_ACQUIRE);
-    for (int k = 0; k < 8; k++)
-        if (maybe_object(t->cpu.x[k], lo, hi)) prepare(t, t->cpu.x[k]);
+    if (lo > hi) return;
+    __m128i lower = _mm_set1_epi64x((int64_t)lo), upper = _mm_set1_epi64x((int64_t)hi);
+    unsigned candidates = object_address_mask(t->cpu.x, lower, upper) |
+                          (object_address_mask(t->cpu.x + 2, lower, upper) << 2) |
+                          (object_address_mask(t->cpu.x + 4, lower, upper) << 4) |
+                          (object_address_mask(t->cpu.x + 6, lower, upper) << 6);
+    for (; candidates; candidates &= candidates - 1) {
+        int k = __builtin_ctz(candidates);
+        uint64_t a = t->cpu.x[k];
+        if (!maybe_object(a, lo, hi)) continue;
+        prepare(t, a);
+        /* Preparation can invoke guest allocator callbacks. Check the
+         * remaining registers as they are reached, as in the scalar scan. */
+        for (k++; k < 8; k++)
+            if (maybe_object(t->cpu.x[k], lo, hi)) prepare(t, t->cpu.x[k]);
+        break;
+    }
     if (maybe_object(t->cpu.x[20], lo, hi)) prepare(t, t->cpu.x[20]);   /* native swiftself is outside the C argument mask */
 }
 

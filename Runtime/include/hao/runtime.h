@@ -215,9 +215,9 @@ void hao_callback_entry(void);
 #define HAO_GUARD_NATIVE 1     /* around one native call or trap of a segment */
 #define HAO_GUARD_ENTRY  2     /* around a whole segment */
 long hao_eh_guard(void (*fn)(void *), hao_seg *seg, long kind);
-/* bridge_x86_64.S: a NATIVE guard (hao_eh_guard's frame and landing pad) around hao_swift_objects_raw_args(t)
+/* bridge_x86_64.S: a NATIVE guard (hao_eh_guard's frame and landing pad) around object and masked block preparation
  * and the C call fn(x0..x5) of c, the result to x0; 1 when it stopped an exception (runtime.c raw_call) */
-long hao_eh_guard_raw(hao_seg *seg, hao_thread *t, hao_cpu *c, uint64_t fn);
+long hao_eh_guard_raw(hao_seg *seg, hao_thread *t, hao_cpu *c, uint64_t fn, unsigned mask);
 uint64_t hao_eh_guard_pad(void);
 long hao_raw_syscall(long num, const uint64_t args[9], uint64_t *rdx_out, int *err_out);
 

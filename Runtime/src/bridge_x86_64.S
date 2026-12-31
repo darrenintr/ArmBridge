@@ -470,9 +470,9 @@ Lguard_pad:                     /* landing pad: registers restored by the unwind
     .cfi_endproc
 
 /*
- * long hao_eh_guard_raw(hao_seg *seg, hao_thread *t, hao_cpu *c, uint64_t fn)
+ * long hao_eh_guard_raw(hao_seg *seg, hao_thread *t, hao_cpu *c, uint64_t fn, unsigned mask)
  * hao_eh_guard(raw step, seg, HAO_GUARD_NATIVE) without the step function: in
- * the guard, hao_swift_objects_raw_args(t), then fn(c->x[0..5]) with its result
+ * the guard, prepare object and block arguments, then fn(c->x[0..5]) with its result
  * stored to c->x[0]; returns 0. The frame is hao_eh_guard's (rbp, then rbx =
  * seg and r12 = kind, which the personality reads), with c and fn kept below
  * it, so the landing pad the personality installs (hao_eh_guard_pad) unwinds
@@ -497,7 +497,15 @@ _hao_eh_guard_raw:
     pushq %rdx                  /* c  at -24(%rbp) */
     pushq %rcx                  /* fn at -32(%rbp); rsp 16-aligned */
     movq  %rsi, %rdi
+    testl %r8d, %r8d
+    jz    Lraw_plain
+    movl  %r8d, %esi            /* callback mask; ARC may receive a guest block */
+    xorl  %edx, %edx            /* C ABI */
+    callq _hao_thunk_native_args_mask
+    jmp   Lraw_prepared
+Lraw_plain:
     callq _hao_swift_objects_raw_args
+Lraw_prepared:
     movq  -24(%rbp), %r10
     movq  -32(%rbp), %rax
     movq  0(%r10), %rdi

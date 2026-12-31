@@ -1156,7 +1156,26 @@ static int runtime_callback_mask(uint64_t address, const char *symbol)
     if (!symbol || symbol[0] != '_') return -1;
     const char *library;
     int mask;
-    if (!strncmp(symbol, "_objc_", 6)) {
+    if (!strncmp(symbol, "_$s", 3)) {
+        /* Synchronous, fixed library ABIs. Keep the normal Swift calling
+         * convention and result conversion. String contents and hash seeds
+         * are values, not function pointers. AnyObject can contain a block,
+         * and generic values can be indirect, so retain those arguments. */
+        library = "/usr/lib/swift/libswiftCore.dylib";
+        if (!strcmp(symbol, "_$sSS4hash4intoys6HasherVz_tF") ||
+            !strcmp(symbol, "_$ss6HasherV5_seedABSi_tcfC") ||
+            !strcmp(symbol, "_$ss6HasherV9_finalizeSiyF") ||
+            !strcmp(symbol, "_$ss27_stringCompareWithSmolCheck__9expectingSbs11_StringGutsV_ADs01_G16ComparisonResultOtF"))
+            mask = 0;
+        else if (!strcmp(symbol, "_$ss018_bridgeAnyObjectToB0yypyXlSgF") ||
+                 !strcmp(symbol, "_$ss27_bridgeAnythingToObjectiveCyyXlxlF") ||
+                 !strcmp(symbol, "_$ss11AnyHashableVyABxcSHRzlufC"))
+            mask = 1;
+        else if (!strcmp(symbol, "_$s11Observation0A9RegistrarV6access_7keyPathyx_s03KeyE0Cyxq_GtAA10ObservableRzr0_lF")) {
+            library = "/usr/lib/swift/libswiftObservation.dylib";
+            mask = 3;   /* subject, key path; no closure argument */
+        } else return -1;
+    } else if (!strncmp(symbol, "_objc_", 6)) {
         library = "/usr/lib/libobjc.A.dylib";
         if (!strcmp(symbol, "_objc_retain") || !strcmp(symbol, "_objc_release") ||
             !strcmp(symbol, "_objc_autorelease") || !strcmp(symbol, "_objc_autoreleaseReturnValue") ||
@@ -1170,7 +1189,11 @@ static int runtime_callback_mask(uint64_t address, const char *symbol)
         library = "/usr/lib/swift/libswiftCore.dylib";
         if (!strcmp(symbol, "_swift_unknownObjectRetain") || !strcmp(symbol, "_swift_unknownObjectRelease") ||
             !strcmp(symbol, "_swift_getObjectType")) mask = 1;
-        else if (!strcmp(symbol, "_swift_getGenericMetadata") || !strcmp(symbol, "_swift_getWitnessTable") ||
+        else if (!strcmp(symbol, "_swift_conformsToProtocol2") ||
+                 !strcmp(symbol, "_swift_unknownObjectWeakLoadStrong") ||
+                 !strcmp(symbol, "_swift_unknownObjectWeakDestroy") ||
+                 !strcmp(symbol, "_swift_unknownObjectWeakCopyInit") ||
+                 !strcmp(symbol, "_swift_getGenericMetadata") || !strcmp(symbol, "_swift_getWitnessTable") ||
                  !strcmp(symbol, "_swift_getEnumCaseMultiPayload") || !strcmp(symbol, "_swift_storeEnumTagMultiPayload") ||
                  !strcmp(symbol, "_swift_getTypeByMangledNameInContext2") ||
                  !strcmp(symbol, "_swift_getTypeByMangledNameInContextInMetadataState2")) mask = 0;
@@ -1280,12 +1303,25 @@ static void make_plan(hao_plan *p, uint64_t native, const char *gname, const hao
         if (mask >= 0) {
             p->flags |= HAO_PLAN_MASKED;
             p->argmask = (uint16_t)mask;
+            /* Exact C entry points only. ARC operands can be guest blocks,
+             * so unlike plain memory leaves they retain their callback mask
+             * even on the direct path. Metadata operations can return pairs. */
+            if (!p->swiftcall && !p->swift_enum && p->flags == HAO_PLAN_MASKED &&
+                (!strncmp(gname, "_objc_", 6) || !strncmp(gname, "_os_unfair_lock_", 16) ||
+                 !strcmp(gname, "_swift_unknownObjectRetain") || !strcmp(gname, "_swift_unknownObjectRelease"))) {
+                p->cls = HAO_BR_EXACT;
+                p->src = HAO_BRS_SIGDB;
+                p->raw = 1;
+            }
         }
     }
     if (!r && p->cls == HAO_BR_UNKNOWN && p->kind == HAO_KIND_SITEPACK &&
-        !(p->flags & (HAO_PLAN_SWIFTASYNC | HAO_PLAN_ASYNCARG)) && hao_swift_static_getter(gname)) {
-        p->flags |= HAO_PLAN_MASKED;
-        p->argmask = 0;
+        !(p->flags & (HAO_PLAN_SWIFTASYNC | HAO_PLAN_ASYNCARG))) {
+        int mask = hao_swift_static_getter(gname) ? 0 : runtime_callback_mask(native, gname);
+        if (mask >= 0) {
+            p->flags |= HAO_PLAN_MASKED;
+            p->argmask = (uint16_t)mask;
+        }
     }
 }
 

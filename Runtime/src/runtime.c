@@ -1143,21 +1143,19 @@ static inline __attribute__((always_inline)) void native_step_with(hao_seg *seg,
  * thread is outside guest code (IN_GUEST 0), as it is in run_loop.
  * Returns 0 when the call was made, 1 to leave.
  */
-/* native_step for a plan with raw set (hao_plan.raw: a C memory leaf or Swift runtime reference counting or exclusivity
- * entry point): a C call of x0-x5, the result to x0. None of native_step's conversions applies to it (no
- * argument is code, nothing is typed, no result is converted), and its callers make it around nearly every
- * Swift copy and destroy. Registered guest Swift objects among the arguments are prepared as for any
- * native call (swiftobjects.c). Inside the same NATIVE guard: a release's deinit may run guest code.
+/* A settled integer-only C entry with no ABI conversion: x0-x5 in, x0 out.
+ * Keep masked block and Swift object preparation inside the same NATIVE
+ * guard as the call: a release's deinit may run guest code.
  * hao_eh_guard_raw (bridge_x86_64.S) is that guard with the preparation and the call in it, without a
  * step function between them. 1 when the guard stopped an exception (as hao_eh_guard). */
-static inline __attribute__((always_inline)) long raw_call(hao_seg *seg)
+static inline __attribute__((always_inline)) long raw_call(hao_seg *seg, unsigned mask)
 {
     hao_thread *t = seg->t;
     hao_cpu *c = &t->cpu;
     uint64_t outer_target = t->native_target;
     t->native_target = c->pc;
     t->native_calls++;
-    if (hao_eh_guard_raw(seg, t, c, c->pc)) return 1;
+    if (hao_eh_guard_raw(seg, t, c, c->pc, mask)) return 1;
     t->native_target = outer_target;
     c->pc = c->x[30];
     return 0;
@@ -1178,9 +1176,10 @@ static inline __attribute__((always_inline)) int native_from_code(hao_cpu *c)
     seg->nc_plan = plan;
     seg->nc_target = target;
     seg->nc_key = 0;
-    bool raw = plan && plan->raw && !t->swift_values && !__builtin_expect(hao_bridge_counting, 0) && hao_verbose <= 2 &&
+    bool raw = plan && plan->raw && plan->cls == HAO_BR_EXACT && !plan->swiftfn && !plan->redirect &&
+               !t->swift_values && !__builtin_expect(hao_bridge_counting, 0) && hao_verbose <= 2 &&
                !__builtin_expect(hao_opt.metadata_count, 0);
-    long landed = raw ? raw_call(seg) : hao_eh_guard(native_step, seg, HAO_GUARD_NATIVE);
+    long landed = raw ? raw_call(seg, plan->argmask) : hao_eh_guard(native_step, seg, HAO_GUARD_NATIVE);
     seg->nc_hit = false;
     t->cpu_saves_n = seg->cpu_saves_at_entry;   /* also when an exception skipped a callback's pop */
     if (t->seg != seg) {

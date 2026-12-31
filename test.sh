@@ -17,6 +17,10 @@ Tests/Route.sh
 Tests/DockIcon.sh
 Tests/CLI.sh
 Tests/MemoryPerf.sh
+Tests/ArcPerf.sh
+Tests/SwiftRegisterArgs.sh
+Tests/ObservedValues.sh
+Tests/ReturnCache.sh
 clang -IRuntime/include -arch x86_64 -O2 -Wall -Wextra -Werror -Lbuild/bin -lhao -lobjc \
     -Wl,-rpath,"$PWD/build/bin" Tests/CallbackMasks.c -o "$scratch/callback-masks"
 "$scratch/callback-masks"

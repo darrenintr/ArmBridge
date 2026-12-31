@@ -2002,7 +2002,9 @@ static void trap_get_keypath(hao_thread *t, uint64_t arg)
 {
     (void)arg;
     keypath_pattern(t->cpu.x[0]);
-    hao_thunk_native_args(t);
+    /* swift_getKeyPath(pattern, arguments) receives only two pointers.
+     * Keep object preparation and both pointers, including indirect storage. */
+    hao_thunk_native_args_mask(t, 3, false);
     t->native_calls++;
     hao_native_invoke((uint64_t)(uintptr_t)nat_get_keypath, &t->cpu, 16);
 }
