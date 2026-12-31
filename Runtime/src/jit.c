@@ -60,7 +60,13 @@ static inline int64_t sext(uint64_t v, int bits) { return (int64_t)(v << (64 - b
 #define MAX_BLOCK_BYTES (320u << 10)  /* 96 finite FP16 fused operations, including round-to-odd */
 #define CODE_MB_MAX 1024              /* arena-relative references must fit rel32 */
 #define CODE_MB_DEFAULT 256           /* translated-code space; HAO_JIT_CACHE_MB (1..1024) overrides */
-#define THUNK_AREA ((size_t)THUNK_SLOTS * 32)   /* 32-byte plain thunks */
+/* Plain slots need 7 + 3 + 5 bytes. Keep entries 16-byte aligned, with
+ * a trailing int3. Twice as many callbacks fit in the same 8 MiB of code,
+ * avoiding one W^X window per overflow registration in large Swift apps. */
+#define THUNK_SLOT 16u
+#define THUNK_SLOTS (1u << 19)
+#define THUNK_AREA ((size_t)THUNK_SLOTS * THUNK_SLOT)
+_Static_assert(THUNK_SLOT >= 7 + 3 + 5 && 4096 % THUNK_SLOT == 0, "plain thunk slot");
 #define SIG_SLOT 64
 #define SIG_AREA (4u << 20)           /* 64-byte signature thunks: 65536 */
 #define SCRATCH_SIZE MAX_BLOCK_BYTES /* hao_jit_exec_code (oracle) */
@@ -68,7 +74,6 @@ static inline int64_t sext(uint64_t v, int bits) { return (int64_t)(v << (64 - b
 #define TABLE_BITS 22                  /* largest: large per-image AOT maps retain all entries */
 #define TABLE_SIZE (1u << TABLE_BITS)
 #define TABLE_MAX (TABLE_SIZE / 8 * 7) /* load factor limit of the largest table */
-#define THUNK_SLOTS (1u << 18)        /* plain thunks (32 bytes each, own area) and their hash table */
 
 typedef struct { uint64_t pc; void *code; } tentry;
 
@@ -8771,10 +8776,10 @@ uint64_t hao_thunk_for(uint64_t guest)
     if (s && !fresh) r = s[1];
     else if (s && thunk_ptr == thunk_end) r = extra_thunk(guest, 0, false);
     else if (s && thunk_ptr < thunk_end &&
-             (thunk_ptr < thunk_gen || thunk_page(thunk_area, &thunk_gen, thunk_end, 32, thunk_tab, 1))) {   /* else: the fault path */
-        __atomic_store_n(&thunk_tab[(thunk_ptr - thunk_area) / 32], guest, __ATOMIC_RELEASE);
+             (thunk_ptr < thunk_gen || thunk_page(thunk_area, &thunk_gen, thunk_end, THUNK_SLOT, thunk_tab, 1))) {   /* else: the fault path */
+        __atomic_store_n(&thunk_tab[(thunk_ptr - thunk_area) / THUNK_SLOT], guest, __ATOMIC_RELEASE);
         r = (uint64_t)(uintptr_t)thunk_ptr;
-        __atomic_store_n(&thunk_ptr, thunk_ptr + 32, __ATOMIC_RELEASE);
+        __atomic_store_n(&thunk_ptr, thunk_ptr + THUNK_SLOT, __ATOMIC_RELEASE);
     }
     if (r && fresh) {
         s[1] = r;
@@ -8809,8 +8814,8 @@ uint64_t hao_thunk_target(uint64_t a)
         const uint64_t *record = hao_gmap_get1(&extra_plain, a);
         return record ? record[1] : 0;
     }
-    if ((a - (uint64_t)(uintptr_t)thunk_area) & 31) return 0;
-    return __atomic_load_n(&thunk_tab[(a - (uint64_t)(uintptr_t)thunk_area) / 32], __ATOMIC_ACQUIRE);
+    if ((a - (uint64_t)(uintptr_t)thunk_area) & (THUNK_SLOT - 1)) return 0;
+    return __atomic_load_n(&thunk_tab[(a - (uint64_t)(uintptr_t)thunk_area) / THUNK_SLOT], __ATOMIC_ACQUIRE);
 }
 
 /* Signature thunk: mov r11, guest; mov r10, sig; jmp [rip+0]; .quad

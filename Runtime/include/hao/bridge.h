@@ -159,7 +159,8 @@ typedef struct hao_plan {
     uint8_t probes;                   /* HAO_PLAN_PROBE: calls that looked for an ObjC type */
     uint8_t raw;                      /* a verified C memory leaf or Swift reference counting/exclusivity entry (swiftcc.c
                                        * hao_swift_runtime_raw): C calling convention, integer arguments in x0-x5
-                                       * and result in x0, nothing to convert; translated code calls it directly
+                                       * and result in x0, object pointers only in x0/x1 (hao_swift_objects_raw_args);
+                                       * translated code calls it directly
                                        * (runtime.c hao_native_from_code) */
     uint8_t swiftfn;                  /* 1: bound under a Swift mangled name (a guest function passed to it is a
                                        * Swift function value); kept by every later plan of the address */

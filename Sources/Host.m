@@ -1,7 +1,7 @@
 // Finder launches this thin entry point inside the installed app. execve
 // preserves the launch PID, Apple-event delivery and the caller's arguments.
 #import <AppKit/AppKit.h>
-#import "Policy.h"
+#import "Dock.h"
 
 static int refuse(NSString *reason) {
     fprintf(stderr, "ArmBridge: %s\n", reason.UTF8String);
@@ -46,6 +46,13 @@ int main(int argc, char **argv) {
         NSDictionary *helpers = engineIDs(child(root, @"Contents/Helpers"));
         if (!helpers || ![helpers isEqual:[receipt dictionaryWithValuesForKeys:helpers.allKeys]])
             return refuse(@"轉譯引擎或支援程式已被改動，請重新安裝。");
+        // A pin created while the translated process was running can
+        // outlive the installer. Only consider this verified wrapper and
+        // its own nested payload here, never a name or an unrelated app.
+        if (![receipt[@"Embedded"] boolValue]) {
+            NSError *dockError = repairInstalledDock(root, nil);
+            if (dockError) fprintf(stderr, "ArmBridge: Dock: %s\n", dockError.localizedDescription.UTF8String);
+        }
         NSDictionary *env = guestEnvironment();
         char **args = calloc(argc + 6, sizeof(char *));
         char **vars = calloc(env.count + 1, sizeof(char *));

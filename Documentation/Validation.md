@@ -95,7 +95,21 @@ Gemini 附帶的 backup_manager.xpc 要求 Endpoint Security 權限，沒有建�
 | 分散閉包 JIT 對照 | 25.53 ms | 25.48 ms | 每區塊一個，15 對，差異很小 |
 | 密集閉包延遲載入 AOT | 66.11 ms | 11.50 ms | 8 對。兩版都修正 9,344 個項目，17,027 個 AOT 區塊且沒有 JIT 區塊。一般 SwiftUI 測試沒有命中這個批次處理條件 |
 
-在小型主程式上，完整簽章驗證和系統來源評估並行可節省部分等候時間。在大型程式上反而較慢，因此只有不超過 16 MiB 的主程式才採用並行，兩項檢查仍須通過。Gemini 兩次獨立觀察由開啟要求到第一個可見視窗分別約 39.4 秒和 21.6 秒。舊版在取樣、系統負載與快取狀態不同的條件下執行，不能把差異歸因於新引擎。未量到真實互動延遲和螢幕幀率。
+在小型主程式上，完整簽章驗證和系統來源評估並行可節省部分等候時間。在大型程式上反而較慢，因此只有不超過 16 MiB 的主程式才採用並行，兩項檢查仍須通過。Gemini 兩次獨立觀察由開啟要求到第一個可見視窗分別約 39.4 秒和 21.6 秒。舊版在取樣、系統負載與快取狀態不同的條件下執行，不能把差異歸因於新引擎。這一輪只量到啟動時間。
+
+### 介面排版與回呼
+
+共用引擎縮小了部分 Objective-C 和 Swift 系統函式的回呼參數掃描範圍。函式來源、位址或名稱不符時仍使用原有檢查。一般回呼入口由 32 縮至 16 位元組，同一段 8 MiB 可執行記憶體可容納 524,288 個入口，另多預留 2 MiB 可寫資料。
+
+| 工作量 | 改動前 | 改動後 |
+| --- | ---: | ---: |
+| 登記和反查 45 萬個一般回呼，交錯各三輪的中位數 | 1,988.63 ms | 134.12 ms |
+| Gemini 視窗重新排版，中位數 | 88.3 ms | 55.8 ms |
+| 同一批排版，第 95 百分位 | 112.6 ms | 63.0 ms |
+
+視窗測量用兩個加上計時程式的本機版本，各跑一輪。每次微調實際視窗內容寬度再還原，兩步均同步排版。各完成 64 組，排除頭 8 組後每版各有 112 筆。兩輪背景負載不同。新版每筆排版仍超過 16.7 ms，未量度從輸入到畫面顯示的延遲或實際幀率。
+
+另用獨立測試程式驗證列表更新和文字編輯，各 400 次。兩項的原生和轉譯結果校驗值一致，這次轉譯耗時中位數分別為 3.05 ms 和 0.30 ms。下方指令可重跑這兩個工作量和回呼測試。Gemini 視窗的臨時計時程式沒有打包到發行版本。
 
 ### 重現方式
 
@@ -104,6 +118,8 @@ Gemini 附帶的 backup_manager.xpc 要求 Endpoint Security 權限，沒有建�
 ```sh
 ./build.sh
 ./test.sh
+./Tests/InteractionPerf.sh
+./Tests/ThunkPerf.sh /path/to/previous/bin/libhao.dylib "$PWD/build/bin/libhao.dylib"
 COUNT=2800 ./Tests/UIBenchmark.sh /path/to/previous/bin/hao build/bin/hao
 ./Tests/MemoryPerf.sh /path/to/previous/bin/hao build/bin/hao
 python3 Tests/ClosurePerf.py /path/to/previous/bin/hao build/bin/hao --pairs 10
@@ -120,3 +136,11 @@ bundle=/path/to/Offscreen/RedNaviMTLDriver.bundle
 vk="$bundle/Contents/Resources/vk"
 RN_METAL_COMPUTE=1 REDNAVI_OFFSCREEN_BUNDLE="$bundle" RN_VK_DIR="$vk" RN_AIR_TRANSLATOR_DIR="$vk" ./Tests/Metal.sh
 ```
+
+## Dock 圖示回歸測試
+
+舊版只在啟動後嘗試設定一次圖示。效能測試版曾漏載這段程式，退出後也觀察到 Dock 沿用舊釘選的禁止標記。這次同時測試執行中的圖示與結束後的釘選。
+
+- `Tests/Dock.m` 使用隔離的偏好設定，涵蓋錯指內層原件、來源遷移、失效書籤、同名其他 App 及有效但互相衝突的書籤。連續兩次檢查只寫入一次，留下一份備份，其他釘選不變。
+- `Tests/DockIcon.sh` 安裝兩個識別碼不同的 ARM64 App，延遲建立 AppKit 並切換為一般視窗程式。兩者都通過圖像比對，分別使用獨立圖示檔及系統提供的相容版圖示。測試期間沒有切到前景。
+- 實機更新 Gemini 後，安裝器自動重建失效書籤，解析到外層相容版。29 個釘選的排列維持不變。實際畫面已核對 Gemini 結束後、執行中及經 Homebrew 安裝的 SpeedCrunch 執行中，均未見禁止標記。排查舊快取時曾兩次重新載入使用者的 Dock。安裝器及監察服務不會自動重啟 Dock。

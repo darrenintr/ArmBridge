@@ -285,6 +285,19 @@ static inline bool maybe_object(uint64_t a, uint64_t lo, uint64_t hi)
     return __atomic_load_n(&object_bits[bit >> 6], __ATOMIC_ACQUIRE) >> (bit & 63) & 1;
 }
 
+/* Only for hao_plan.raw. Memory/string operations and the Swift runtime
+ * entries in runtime_fixed take addresses or objects in x0/x1 at most.
+ * Remaining operands are counts, byte values, flags or a diagnostic PC.
+ * None takes swiftself. Keep both object checks inside the exception guard:
+ * releasing the last reference can run a translated destructor. */
+void hao_swift_objects_raw_args(hao_thread *t)
+{
+    if (!__atomic_load_n(&object_count, __ATOMIC_RELAXED)) return;
+    uint64_t lo = __atomic_load_n(&object_min, __ATOMIC_ACQUIRE), hi = __atomic_load_n(&object_max, __ATOMIC_ACQUIRE);
+    if (maybe_object(t->cpu.x[0], lo, hi)) prepare(t, t->cpu.x[0]);
+    if (maybe_object(t->cpu.x[1], lo, hi)) prepare(t, t->cpu.x[1]);
+}
+
 void hao_swift_objects_args(hao_thread *t)
 {
     if (!__atomic_load_n(&object_count, __ATOMIC_RELAXED)) return;

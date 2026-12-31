@@ -215,7 +215,7 @@ void hao_callback_entry(void);
 #define HAO_GUARD_NATIVE 1     /* around one native call or trap of a segment */
 #define HAO_GUARD_ENTRY  2     /* around a whole segment */
 long hao_eh_guard(void (*fn)(void *), hao_seg *seg, long kind);
-/* bridge_x86_64.S: a NATIVE guard (hao_eh_guard's frame and landing pad) around hao_swift_objects_args(t)
+/* bridge_x86_64.S: a NATIVE guard (hao_eh_guard's frame and landing pad) around hao_swift_objects_raw_args(t)
  * and the C call fn(x0..x5) of c, the result to x0; 1 when it stopped an exception (runtime.c raw_call) */
 long hao_eh_guard_raw(hao_seg *seg, hao_thread *t, hao_cpu *c, uint64_t fn);
 uint64_t hao_eh_guard_pad(void);
@@ -873,6 +873,7 @@ bool hao_footprint_limit(uint64_t *footprint, uint64_t *limit);
 void hao_swift_object_prepare(uint64_t object);
 void hao_objc_prepare_generic_class(uint64_t metadata);
 void hao_swift_objects_args(hao_thread *t);
+void hao_swift_objects_raw_args(hao_thread *t);
 /* a value of struct or tuple TYPE guest code made, lent to native Swift code: its closure fields get Swift entries */
 void hao_swift_value_closures(uint64_t type, uint64_t value);
 /* swiftcc.c: the Body a guest body witness returned in native memory (A: its x0-x5): its closures get Swift entries */

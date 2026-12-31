@@ -226,6 +226,14 @@ static BOOL sameOwner(NSDictionary *old, NSDictionary *guest) {
     return [old[@"ID"] isEqual:guest[@"ID"]] && [old[@"Team"] isEqual:guest[@"Team"]];
 }
 
+// Only final, published apps can become Dock targets. A concurrent change
+// to the Dock must not turn a successful installation into a failure.
+static void updateDock(NSURL *wrapper, NSURL *source) {
+    if (silentInstall) return;
+    NSError *error = repairInstalledDock(wrapper, source);
+    if (error) fprintf(stderr, "ArmBridge: Dock: %s\n", error.localizedDescription.UTF8String);
+}
+
 static int installLocked(Target *source, NSURL *dest, NSURL *tools, NSMutableDictionary *receipt, BOOL automatic, NSNumber *keychainPolicy) {
     NSFileManager *fm = NSFileManager.defaultManager;
     NSURL *final = child(dest, source.url.lastPathComponent);
@@ -251,6 +259,7 @@ static int installLocked(Target *source, NSURL *dest, NSURL *tools, NSMutableDic
         NSMutableDictionary *prior = [old mutableCopy];
         [prior removeObjectForKey:@"DevelopmentXPC"];
         if ([prior isEqual:receipt]) {
+            updateDock(final, source.url);
             report(@{@"status":@"current", @"app":final.path});
             return 0;
         }
@@ -278,6 +287,7 @@ static int installLocked(Target *source, NSURL *dest, NSURL *tools, NSMutableDic
         }
     }
     if (![fm removeItemAtURL:stage error:&error]) fprintf(stderr, "ArmBridge: %s\n", error.localizedDescription.UTF8String);
+    if (!result) updateDock(final, source.url);
     return result;
 }
 
@@ -334,7 +344,13 @@ static int integrate(NSURL *path, BOOL restore, BOOL automatic) {
         NSURL *saved = child(backup, leaf);
         Target *current = [[Target alloc] initWithURL:app];
         if (!current.valid) return fail(current.message, automatic ? EX_TEMPFAIL : EX_DATAERR);
-        if (current.native && !restore) { report(current.summary); return 0; }
+        if (current.native && !restore) {
+            NSDictionary *pl = [NSDictionary dictionaryWithContentsOfURL:child(app, @"Contents/Info.plist") error:nil];
+            if ([pl[@"CFBundleExecutable"] isEqual:@"ArmBridgeHost"] && [pl[@"ArmBridge"] isKindOfClass:NSDictionary.class])
+                updateDock(app, nil);
+            report(current.summary);
+            return 0;
+        }
         if (restore && !current.native) return fail(@"目前已是 ARM 原件。", EX_USAGE);
         struct stat directory;
         BOOL exists = lstat(backup.fileSystemRepresentation, &directory) == 0;
@@ -374,6 +390,7 @@ static int integrate(NSURL *path, BOOL restore, BOOL automatic) {
             lstat(saved.fileSystemRepresentation, &now) || !sameFile(other, now) ||
             renamex_np(saved.fileSystemRepresentation, app.fileSystemRepresentation, RENAME_SWAP))
             return fail(error.localizedDescription ?: @"原件或安裝位置已改變，未作交換。", EX_DATAERR);
+        if (!restore) updateDock(app, saved);
         report(@{@"status":restore ? @"restored" : @"integrated", @"app":app.path, @"saved":saved.path});
         return 0;
     } @finally { close(lock); }

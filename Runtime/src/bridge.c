@@ -1147,6 +1147,45 @@ static bool memory_leaf(uint64_t address, const char *symbol)
     return false;
 }
 
+/* Known native runtime signatures. ARC can operate on a block, so keep
+ * preparation of the object itself. Metadata and lock operations accept
+ * no direct callback or block arguments. Never apply a mask based on a
+ * name alone, or replace an existing interface unit / ABI conversion. */
+static int runtime_callback_mask(uint64_t address, const char *symbol)
+{
+    if (!symbol || symbol[0] != '_') return -1;
+    const char *library;
+    int mask;
+    if (!strncmp(symbol, "_objc_", 6)) {
+        library = "/usr/lib/libobjc.A.dylib";
+        if (!strcmp(symbol, "_objc_retain") || !strcmp(symbol, "_objc_release") ||
+            !strcmp(symbol, "_objc_autorelease") || !strcmp(symbol, "_objc_autoreleaseReturnValue") ||
+            !strcmp(symbol, "_objc_retainAutoreleasedReturnValue") || !strcmp(symbol, "_objc_claimAutoreleasedReturnValue") ||
+            !strcmp(symbol, "_objc_retainAutoreleaseReturnValue") || !strcmp(symbol, "_objc_retainAutorelease") ||
+            !strcmp(symbol, "_objc_retainBlock")) mask = 1;
+        else if (!strcmp(symbol, "_objc_storeStrong") || !strcmp(symbol, "_objc_storeWeak") ||
+                 !strcmp(symbol, "_objc_initWeak")) mask = 2;
+        else return -1;
+    } else if (!strncmp(symbol, "_swift_", 7)) {
+        library = "/usr/lib/swift/libswiftCore.dylib";
+        if (!strcmp(symbol, "_swift_unknownObjectRetain") || !strcmp(symbol, "_swift_unknownObjectRelease") ||
+            !strcmp(symbol, "_swift_getObjectType")) mask = 1;
+        else if (!strcmp(symbol, "_swift_getGenericMetadata") || !strcmp(symbol, "_swift_getWitnessTable") ||
+                 !strcmp(symbol, "_swift_getEnumCaseMultiPayload") || !strcmp(symbol, "_swift_storeEnumTagMultiPayload") ||
+                 !strcmp(symbol, "_swift_getTypeByMangledNameInContext2") ||
+                 !strcmp(symbol, "_swift_getTypeByMangledNameInContextInMetadataState2")) mask = 0;
+        else return -1;
+    } else if (!strcmp(symbol, "_os_unfair_lock_lock") || !strcmp(symbol, "_os_unfair_lock_unlock")) {
+        library = "/usr/lib/system/libsystem_platform.dylib";
+        mask = 0;
+    } else return -1;
+    Dl_info info;
+    const void *pc = (const void *)(uintptr_t)address;
+    if (!dladdr(pc, &info) || pc != info.dli_saddr || !info.dli_sname || !info.dli_fname ||
+        strcmp(info.dli_fname, library) || strcmp(info.dli_sname, symbol + 1)) return -1;
+    return mask;
+}
+
 static void make_plan(hao_plan *p, uint64_t native, const char *gname, const hao_if_view *v, const hao_if_rec *r, int tsrc,
                       char tkind, const char *tenc)
 {
@@ -1236,6 +1275,13 @@ static void make_plan(hao_plan *p, uint64_t native, const char *gname, const hao
      * swifttailcc callee pops its own area (no repack, as for kind K). */
     if (p->cls == HAO_BR_UNKNOWN && !p->kind && !(p->flags & HAO_PLAN_SWIFTASYNC) && gname && !strncmp(gname, "_$s", 3))
         p->kind = HAO_KIND_SITEPACK;
+    if (!r && !tsrc && p->cls == HAO_BR_UNKNOWN && !p->kind && !p->swiftfn) {
+        int mask = runtime_callback_mask(native, gname);
+        if (mask >= 0) {
+            p->flags |= HAO_PLAN_MASKED;
+            p->argmask = (uint16_t)mask;
+        }
+    }
     if (!r && p->cls == HAO_BR_UNKNOWN && p->kind == HAO_KIND_SITEPACK &&
         !(p->flags & (HAO_PLAN_SWIFTASYNC | HAO_PLAN_ASYNCARG)) && hao_swift_static_getter(gname)) {
         p->flags |= HAO_PLAN_MASKED;

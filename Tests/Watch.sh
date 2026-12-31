@@ -69,7 +69,9 @@ printf 'ready\n' > "$existing_dmg"
 printf 'ready\n' > "$scratch/Apps One/Outside.dmg"
 common=(--source "$scratch/Apps One" --source "$scratch/Apps Two" --inbox "$inbox" --destination "$scratch/Destination")
 "$scratch/bin/armbridge-watch" --once "${common[@]}"
-[[ $(cat "$ARM_BRIDGE_WATCH_TEST_LOG") == "$existing"$'\n'"$existing_dmg" ]] ||
+# Each item has its own settle deadline. Either may become ready first.
+# Require exactly one call per input without relying on timer coalescing.
+[[ $(LC_ALL=C sort "$ARM_BRIDGE_WATCH_TEST_LOG") == "$existing"$'\n'"$existing_dmg" ]] ||
     fail '--once should process the ARM app and the inbox image'
 : > "$ARM_BRIDGE_WATCH_TEST_LOG"
 

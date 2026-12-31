@@ -2,7 +2,7 @@
 #import <mach-o/dyld.h>
 #import <sysexits.h>
 
-#import "Inspect.h"
+#import "Dock.h"
 
 static const NSTimeInterval copyQuietTime = 3;
 static const NSTimeInterval reconcileInterval = 30;
@@ -323,6 +323,7 @@ static void receiveEvents(ConstFSEventStreamRef stream, void *context, size_t co
             [self refreshStream];
             [self scanSourcesWithBaseline:NO];
             [self scheduleEvaluation];
+            repairNewManagedPins(self->_destination);
         }
     });
     dispatch_activate(_reconcileTimer);

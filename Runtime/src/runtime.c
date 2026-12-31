@@ -1097,7 +1097,9 @@ static inline __attribute__((always_inline)) void native_step_with(hao_seg *seg,
     bool swiftfn = (p && p->swiftfn) || native_swift_symbol(pc);
     seg->async_target = expected_async_resume(seg, p);
     hao_thunk_native_args_mask(t, mask, swiftfn);
-    if (swiftfn) swift_stack_args(t, pc, p, mask);
+    /* With no possible stack callbacks every slot would be skipped. The
+     * actual call still packs its arguments in native_call below. */
+    if (swiftfn && (mask >> 8)) swift_stack_args(t, pc, p, mask);
     t->native_calls++;
     unsigned objc_enum_result = p && p->src == HAO_BRS_OBJCIMP ? hao_objc_enum_args(c, pc, false) : 0;
     unsigned swift_enum = p ? __atomic_load_n(&p->swift_enum, __ATOMIC_RELAXED) : 0;   /* NSTextAlignment in a Swift signature (swiftcc.c) or a generated C function row */

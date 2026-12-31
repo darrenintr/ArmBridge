@@ -19,16 +19,17 @@
 - 在 Finder 選一個受信任的 App、DMG 或 ZIP，右鍵選「服務」裡的「使用 ArmBridge 安裝並開啟」。系統服務會使用相同的檢查流程。只有明確選用這個動作或 `armbridge open` 才會在安裝後直接開啟。
 - 把純 ARM 的 `.app` 直接複製到 `~/Applications/ArmBridge` 時，監察服務會在複製完成、簽章檢查通過後把它換成同名相容版。等候安裝完成才雙擊。這條路徑會將原件保存在同一層的隱藏 `.armbridge-saved-*` 目錄，請保留它，以便還原。若已有同名原件備份，服務會保留現狀。
 - 想保留來源路徑不變，請使用 `Install` 收件夾。外面的 `/Applications` 和 `~/Applications` 也只會建立額外一份相容版。
-- Dock 請釘選外層的 `.app`。若舊捷徑指向 `Contents/Resources/ArmBridgeOriginal`，macOS 會依照原件的 ARM 架構畫上禁止符號。修復工具只更新對應的釘選 URL、書籤及識別碼，保留排列及其他項目。修改前會備份該項目至 `~/Library/Application Support/ArmBridge/Dock Backups`。開啟時，普通 AppKit 應用也會使用相容版保存的圖示。內層原件只供轉譯器載入。
+- Dock 請釘選 `~/Applications/ArmBridge` 裡的相容版。安裝、更新或啟動時，ArmBridge 會檢查對應的釘選。若指向內層 ARM 原件或書籤失效，會核對簽章、備份該項目，再於原位重建釘選。安裝時也會處理指向本次安裝來源且簽章吻合的釘選。備份位於 `~/Library/Application Support/ArmBridge/Dock Backups`。
+- 啟用監察服務後，每 30 秒會檢查有沒有新釘選指向相容版目錄內的原件。一般 AppKit 程式在啟動和切回前景時也會套用相容版圖示。沒有獨立圖示檔時，會使用 macOS 提供給相容版的圖示。直接查看純 ARM 原件仍可能看到禁止符號。
 
-以下指令假設已啟用下方的終端入口。原位切換只接受目前使用者擁有的 App 與私人目錄。還原前請先結束該 App。還原後保留另一份相容版，監察服務不會立即改回去。
+以下指令假設已啟用下方的終端入口。原位切換只接受目前使用者擁有的 App 與私人目錄。還原前請先結束該 App。還原後保留另一份相容版，監察服務不會立即改回去。`fix-dock` 供手動檢查或修復舊釘選，平時毋須執行。
 
 ```sh
 armbridge open "$HOME/Downloads/Example.zip"
 armbridge integrate "$HOME/Applications/Example.app"
 armbridge restore "$HOME/Applications/Example.app"
-armbridge fix-dock "$HOME/Applications/ArmBridge/Gemini.app" --dry-run
-armbridge fix-dock "$HOME/Applications/ArmBridge/Gemini.app"
+armbridge fix-dock "$HOME/Applications/ArmBridge/Example.app" --dry-run
+armbridge fix-dock "$HOME/Applications/ArmBridge/Example.app"
 ```
 
 ## 終端工具
