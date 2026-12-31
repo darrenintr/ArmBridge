@@ -84,6 +84,12 @@ install "$fixture" "$direct" current
 /usr/bin/codesign --verify --strict --deep "$app"
 diff -r "$fixture" "$payload"
 probe "$app"
+expect_exit 0 "$project/Tools/accessibility.sh" "$app"
+grep -F "$app" "$stdout" >/dev/null || fail 'missing verified outer path'
+grep -F "$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$app/Contents/Info.plist")" "$stdout" >/dev/null || fail 'missing wrapper ID'
+expect_exit 65 "$project/Tools/accessibility.sh" "$payload"
+expect_exit 65 "$project/Tools/accessibility.sh" "$fixture"
+echo 'PASS: accessibility helper identifies the outer app and rejects both originals'
 echo 'PASS: direct installation, idempotent reinstall, intact payload, and headless probe'
 
 image_contents="$scratch/Image Contents"
@@ -163,6 +169,7 @@ expect_exit 69 "$changed/Contents/MacOS/ArmBridgeHost" --probe
 echo 'PASS: preflight without execution and rejection of substituted runtime library'
 
 /usr/libexec/PlistBuddy -c 'Set :CFBundleName Modified' "$payload/Contents/Info.plist"
+expect_exit 65 "$project/Tools/accessibility.sh" "$app"
 expect_exit 69 "$app/Contents/MacOS/ArmBridgeHost" --probe
 [[ ! -s "$stdout" && -s "$stderr" ]] || fail 'modified payload was not refused before the demo ran'
 

@@ -28,6 +28,7 @@ Tests/AOT.sh
 Tests/XPC.sh
 Tests/Formats.sh
 Tests/NativePlugin.sh
+Tests/AudioUnit.sh
 Tests/KeychainUI.sh
 Tests/WebView.sh
 Tests/ArrayStorage.sh

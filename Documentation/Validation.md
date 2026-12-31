@@ -199,3 +199,19 @@ RN_METAL_COMPUTE=1 REDNAVI_OFFSCREEN_BUNDLE="$bundle" RN_VK_DIR="$vk" RN_AIR_TRA
 ```
 
 另可手動執行 `./Tests/WindowFramesCheck.sh` 驗證取樣器。它開啟兩個不主動取得焦點的小型測試視窗。實測被遮蓋的變色區域在 2 秒內量到 25 次變化，同一視窗的靜止區域及其上方的遮蓋視窗均為 0 次。
+
+## 原生系統外掛和語音輸入
+
+在 Intel macOS 26.7.4，以 `1eeeaf7` 和只套用系統外掛修正的版本測試。舊版透過原生 CoreFoundation 載入通用系統外掛時，優先選了 ARM 切片。原生框架無法調用這些未提供型別資訊的工廠函式。載入音訊單元時先出現 `AUHALFactory` 解析失敗，接著 `AudioComponentInstanceNew` 回傳 -1，最後存取 `AVAudioEngine.inputNode` 發生 AVFAudio 例外。
+
+更新後，在原生 CoreFoundation 要求開啟系統外掛、路徑與實際檔案都位於 `/System/Library`、檔案位於套件的 `Contents/MacOS` 且非僅有 ARM 架構時，交由系統 dyld 處理。應用程式自己的外掛和 ARM 程式直接呼叫的 dlopen 仍走原有判斷。不會把 ARM 函式位址強制轉交給 Intel 客戶端。
+
+| 測試 | 原版 | 修正版 |
+| --- | --- | --- |
+| `Tests/NativePlugin.sh` 兩次取得 CoreAudio 和 HID 工廠函式 | 位址所在映像為 ARM64 | 兩次都是 x86_64，原有 Security 解析測試通過 |
+| `Tests/AudioUnit.sh` 建立及釋放 Apple HAL Output | 原生及 CLI 成功，ARM App 回傳 -1 | 三條路徑全部成功 |
+| 獨立 ARM64 測試程式讀取 `AVAudioEngine.inputNode` | AVFAudio 例外，error -1 | 連續 10 次成功，音訊引擎未啟動 |
+
+以上檢查沒有開始錄音、建立麥克風串流或送出內容。測試用 ARM App 由本機臨時簽署，適用於 `--arm-app`。此表沒有涵蓋 Google 語音服務或完整的 Speak to Window 互動。
+
+`Tools/accessibility.sh` 可辨認已安裝的外層相容版，避免誤選應用程式內部的原版。`Tests/Integration.sh` 驗證外層、原版、內層副本和被改動的套件。

@@ -134,6 +134,18 @@ brew --version
 
 同一來源的更新會保留此選擇。新安裝的其他 App 預設維持正常互動。如果要恢復指定 App 的預設行為，可在手動安裝時改用 `--default-keychain-ui`。自動安裝服務不能改變選擇。這項設定不適用於 App 自行啟動的外部程序和 XPC 服務。詳見 [Apple 的 macOS 鑰匙圈說明](https://developer.apple.com/documentation/technotes/tn3137-on-mac-keychains)。
 
+### 分享視窗與 macOS 授權
+
+macOS 會按程式的簽署身分核對隱私授權。ArmBridge 相容版與內層的 ARM 原版可以有相同的名稱和圖示，但各有自己的身分。安裝器目前以臨時簽章封裝，更新後即使路徑相同，舊授權仍可能失效。[Apple 對臨時簽章的說明](https://developer.apple.com/forums/thread/739988)解釋了這項限制。
+
+1. 只為你信任且需要分享視窗的程式啟用權限。結束程式，在「系統設定 → 隱私權與安全性」檢查「螢幕與系統音訊錄製」。若該功能另有要求，再檢查「輔助使用」。[Google 的視窗分享說明](https://support.google.com/gemini/thread/425384124/introducing-gemini-for-mac-a-native-ai-experience-for-your-desktop?hl=en-gb)列出 Gemini 需要這兩項權限。
+2. 如果權限已經有效，保留原有設定。若選錯同名原版或舊相容版項目失效，按「＋」，再按 ⇧⌘G 輸入安裝路徑，例如 `~/Applications/ArmBridge/Gemini.app`。選外層相容版。不要從程式的權限提示框拖入圖示，這可能會傳出內層原版的暫存副本。若無法重新加入，只移除該程式已失效的項目再試。
+3. 從 Finder 開啟同一份相容版。依 [Google 的 Mac 版說明](https://support.google.com/gemini/answer/17011627?hl=en-45)，在 Gemini 按「＋」選「分享視窗」。建議先選空白測試視窗，檢查預覽再決定是否送出。
+
+可執行 `./Tools/accessibility.sh --reveal "$HOME/Applications/ArmBridge/Gemini.app"` 在 Finder 顯示經核對的外層程式並開啟「輔助使用」。其他相容版請換用其實際安裝路徑。省略 `--reveal` 只列印路徑和內外識別碼，這個工具不讀取或變更授權。
+
+轉譯器不會代替使用者核准隱私權限。`--no-keychain-ui` 只影響鑰匙圈互動。[Apple 螢幕錄製設定](https://support.apple.com/guide/mac-help/control-access-screen-system-audio-recording-mchld6aa7d23/mac)列出系統提供的控制項。
+
 ### 停用與移除
 
 執行 `./Tools/disable.sh` 會卸載個人 LaunchAgent 並移除對應 plist。已安裝的程式、Install 內的原件和工具會保留。可用 `./Tools/enable.sh` 恢復。兩者都毋須重新啟動。

@@ -23,3 +23,4 @@ status=0
 cat "$scratch/run.log"
 [ "$status" -eq 0 ] || exit "$status"
 grep -Fqx 'PASS: Security requirement parser accepted, copied and rejected expected inputs' "$scratch/run.log"
+grep -Fqx 'PASS: CFBundle returned native CoreAudio and HID factories on both opens' "$scratch/run.log"
