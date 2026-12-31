@@ -14,6 +14,10 @@
  *   - a guest that is not Apple-signed and claims entitlements beyond the
  *     ones hao holds (tools/hao.entitlements, plus get-task-allow) is
  *     refused: it would run without them, under hao's identity;
+ *   - --hosted-app has a separate admission path for non-sandboxed,
+ *     hardened Developer ID applications. The guest retains library
+ *     validation and executes solely under an unprivileged local host.
+ *     No publisher entitlements are copied to or granted by the host.
  *   - Apple-signed guests run; their entitlements are not carried (embed
  *     such programs with tools/hao-embed to keep their identity);
  *   - a set-user-ID or set-group-ID guest whose privilege this process
@@ -256,7 +260,7 @@ static struct {
     OSStatus (*check)(SecStaticCodeRef_, SecCSFlags_, SecRequirementRef_);
     OSStatus (*req)(CFStringRef, SecCSFlags_, SecRequirementRef_ *);
     OSStatus (*info)(SecStaticCodeRef_, SecCSFlags_, CFDictionaryRef *);
-    CFStringRef *k_arch, *k_subarch, *k_unique, *k_cdhashes;
+    CFStringRef *k_arch, *k_subarch, *k_unique, *k_cdhashes, *k_ents;
 } sec;
 
 static struct {
@@ -265,6 +269,12 @@ static struct {
     CFDictionaryRef (*dict)(CFAllocatorRef, const void **, const void **, CFIndex, const CFDictionaryKeyCallBacks *,
                             const CFDictionaryValueCallBacks *);
     const void *(*dict_get)(CFDictionaryRef, const void *);
+    CFIndex (*count)(CFDictionaryRef);
+    void (*pairs)(CFDictionaryRef, const void **, const void **);
+    Boolean (*string)(CFStringRef, char *, CFIndex, CFStringEncoding);
+    CFTypeID (*type)(CFTypeRef);
+    CFTypeID (*dict_type)(void), (*str_type)(void);
+    CFBooleanRef *false_value;
     CFStringRef (*str)(CFAllocatorRef, const char *, CFStringEncoding);
     CFIndex (*data_len)(CFDataRef);
     const UInt8 *(*data_ptr)(CFDataRef);
@@ -288,6 +298,13 @@ static bool sec_load(void)
     CF(num, "CFNumberCreate");
     CF(dict, "CFDictionaryCreate");
     CF(dict_get, "CFDictionaryGetValue");
+    CF(count, "CFDictionaryGetCount");
+    CF(pairs, "CFDictionaryGetKeysAndValues");
+    CF(string, "CFStringGetCString");
+    CF(type, "CFGetTypeID");
+    CF(dict_type, "CFDictionaryGetTypeID");
+    CF(str_type, "CFStringGetTypeID");
+    CF(false_value, "kCFBooleanFalse");
     CF(str, "CFStringCreateWithCString");
     CF(data_len, "CFDataGetLength");
     CF(data_ptr, "CFDataGetBytePtr");
@@ -305,6 +322,7 @@ static bool sec_load(void)
     SYM(k_arch, "kSecCodeAttributeArchitecture");
     SYM(k_subarch, "kSecCodeAttributeSubarchitecture");
     SYM(k_unique, "kSecCodeInfoUnique");
+    SYM(k_ents, "kSecCodeInfoEntitlementsDict");
 #undef SYM
     *(void **)&sec.k_cdhashes = dlsym(h, "kSecCodeInfoCdHashes");   /* every CodeDirectory's cdhash, if known */
     state = 1;
@@ -382,7 +400,49 @@ bool hao_spawn_signed_slice(const char *path, int cpu, uint32_t subtype, const u
     return valid;
 }
 
-static int sec_verdict(const char *path, uint32_t subtype, const hao_codesig *s, bool *apple, const char *team, bool *team_ok,
+/* Use the signed dictionary decoded by Security, never a substring of raw
+ * XML. Exclude sandboxed apps (running outside that sandbox is unsafe),
+ * system/privileged capabilities and unfamiliar restrictions. The following
+ * are service requests only: the host never acquires or simulates them. */
+static bool hosted_services(CFDictionaryRef info, const hao_codesig *sig, char *why, size_t n)
+{
+    static const char *const known[] = {
+        "com.apple.application-identifier", "com.apple.developer.team-identifier",
+        "com.apple.developer.aps-environment", "com.apple.developer.associated-domains",
+        "com.apple.security.application-groups", "keychain-access-groups",
+        "com.apple.security.automation.apple-events", "com.apple.security.device.audio-input",
+        "com.apple.security.device.camera", "com.apple.security.files.user-selected.read-only",
+        "com.apple.security.files.user-selected.read-write", "com.apple.security.network.client",
+        "com.apple.security.network.server", "com.apple.security.personal-information.calendars",
+        "com.apple.security.personal-information.location", "com.apple.security.personal-information.addressbook",
+        "com.apple.security.personal-information.photos-library"
+    };
+    CFDictionaryRef ent = cf.dict_get(info, *sec.k_ents);
+    if (!ent && !sig->ents && !sig->der_ents) return true;
+    if (!ent || cf.type(ent) != cf.dict_type() || cf.count(ent) > 64) {
+        snprintf(why, n, "cannot determine signed service requests");
+        return false;
+    }
+    const void *keys[64], *values[64];
+    cf.pairs(ent, keys, values);
+    for (CFIndex i = 0; i < cf.count(ent); i++) {
+        char key[256] = "";
+        if (cf.type(keys[i]) != cf.str_type() || !cf.string(keys[i], key, sizeof key, kCFStringEncodingASCII)) {
+            snprintf(why, n, "invalid service key");
+            return false;
+        }
+        if (!strcmp(key, "com.apple.security.app-sandbox") && values[i] == *cf.false_value) continue;
+        size_t j = 0;
+        while (j < sizeof known / sizeof *known && strcmp(key, known[j])) j++;
+        if (j == sizeof known / sizeof *known) {
+            snprintf(why, n, "host cannot preserve %s", key);
+            return false;
+        }
+    }
+    return true;
+}
+
+static int sec_verdict(const char *path, uint32_t subtype, const hao_codesig *s, bool *apple, const char *team, bool *team_ok, bool hosted,
                        char *why, size_t n)
 {
     SecStaticCodeRef_ code = selected_static_code(path, CPU_TYPE_ARM64, subtype, why, n);
@@ -400,6 +460,26 @@ static int sec_verdict(const char *path, uint32_t subtype, const hao_codesig *s,
         cf.release(info);
     }
     if (!bound) { snprintf(why, n, "Security validated a different CodeDirectory (file changed during the check?)"); rc = -1; goto out; }
+    if (hosted) {
+        /* Developer ID Application intermediate and leaf, equal Team ID.
+         * Strict verification also covers the original resources. */
+        const char *t = s->team;
+        if (!t || strlen(t) != 10 || strspn(t, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") != 10) {
+            snprintf(why, n, "invalid Developer ID team"); rc = -1; goto out;
+        }
+        char req[256];
+        snprintf(req, sizeof req, "anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists "
+                 "and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"%s\"", t);
+        info = NULL;
+        if (!sec_satisfies(code, req) || sec.check(code, 1u << 4, NULL) != 0 ||
+            sec.info(code, kSecCSSigningInformation_, &info) != 0 || !info) {
+            snprintf(why, n, "hosted execution requires a valid Developer ID Application signature");
+            rc = -1; goto out;
+        }
+        bool eligible = hosted_services(info, s, why, n);
+        cf.release(info);
+        if (!eligible) { rc = -1; goto out; }
+    }
     *apple = sec_satisfies(code, "anchor apple");
     if (team && team_ok) {
         char r[160];
@@ -424,7 +504,7 @@ out:
  */
 enum { SEC_CHILD_VALID = 90, SEC_CHILD_APPLE = 91, SEC_CHILD_REFUSED = 92 };
 
-static int sec_ask(const char *path, uint32_t subtype, const hao_codesig *s, bool *apple, char *why, size_t n)
+static int sec_ask(const char *path, uint32_t subtype, const hao_codesig *s, bool *apple, bool hosted, char *why, size_t n)
 {
     int p[2];
     if (pipe(p) != 0) { snprintf(why, n, "cannot ask Security.framework (pipe: %s)", strerror(errno)); return -1; }
@@ -436,7 +516,7 @@ static int sec_ask(const char *path, uint32_t subtype, const hao_codesig *s, boo
         close(p[0]);
         bool a = false;
         char w[400] = "";
-        int r = sec_verdict(path, subtype, s, &a, NULL, NULL, w, sizeof w);
+        int r = sec_verdict(path, subtype, s, &a, NULL, NULL, hosted, w, sizeof w);
         if (r != 0) (void)!write(p[1], w, strlen(w));
         _exit(r != 0 ? SEC_CHILD_REFUSED : a ? SEC_CHILD_APPLE : SEC_CHILD_VALID);
     }
@@ -544,7 +624,7 @@ static void sig_refuse(FILE *f, const char *path, const char *fmt, ...)
  * runs, whatever happens to the file meanwhile. path names the file in
  * diagnostics and is what Security.framework opens (sec_verdict).
  * 0: run it; -1: refused (diagnostic printed). */
-static int guest_sig_enforce(int fd, const char *path, bool app)
+static int guest_sig_enforce(int fd, const char *path, bool app, bool hosted)
 {
     FILE *f = HAO_DIAG;
     double t0 = now_us();
@@ -597,7 +677,14 @@ static int guest_sig_enforce(int fd, const char *path, bool app)
     if (app) {
         /* Only ordinary signed code. A valid signature is not permission to
          * impersonate its publisher, apply entitlements or drop constraints. */
-        if (s.platform || s.ents || s.der_ents || s.constrained || (s.flags & ~(CS_ADHOC_ | 0x20000u))) {
+        if (hosted) {
+            if (s.platform || s.constrained || s.flags != 0x10000u /* CS_RUNTIME */ ||
+                !hao_codesig_library_validated(&s) || !s.team) {
+                snprintf(why, sizeof why, "hosted app needs an unconstrained hardened Developer ID with library validation");
+                rc = -1;
+                goto out;
+            }
+        } else if (s.platform || s.ents || s.der_ents || s.constrained || (s.flags & ~(CS_ADHOC_ | 0x20000u))) {
             snprintf(why, sizeof why, "untouched ARM app cannot preserve entitlements, constraints or signing policy");
             rc = -1;
             goto out;
@@ -615,7 +702,15 @@ static int guest_sig_enforce(int fd, const char *path, bool app)
     }
     hao_guest_switches_for(&s);   /* before the trust list below is read */
     /* who vouches for this CodeDirectory */
-    if (s.flags & CS_ADHOC_) {
+    if (hosted) {
+        if (sec_ask(path, sl->cpusubtype, &s, &apple, true, w2, sizeof w2) != 0 || apple) {
+            snprintf(why, sizeof why, "%s", w2[0] ? w2 : "system apps cannot be hosted");
+            rc = -1;
+            goto out;
+        }
+        kind = "hosted Developer ID";
+        by = "Security.framework";
+    } else if (s.flags & CS_ADHOC_) {
         kind = "ad hoc";
         by = "CodeDirectory and page hashes";
     } else {
@@ -645,7 +740,7 @@ static int guest_sig_enforce(int fd, const char *path, bool app)
                     hao_diag_prefix(f);
                     fprintf(f, "%s: the kernel did not register the signature (%s); asking Security.framework\n", path, kw);
                 }
-                if (sec_ask(path, sl->cpusubtype, &s, &apple, w2, sizeof w2) != 0) {
+                if (sec_ask(path, sl->cpusubtype, &s, &apple, false, w2, sizeof w2) != 0) {
                     snprintf(why, sizeof why, "%s; the cdhash is in no trusted cdhash list, and the kernel did not "
                              "register the signature (%s)", w2, kw);
                     rc = -1;
@@ -658,7 +753,7 @@ static int guest_sig_enforce(int fd, const char *path, bool app)
     }
     if (s.ents && s.ents_len > 8) foreign = hao_entitlements_foreign((const char *)s.ents + 8, s.ents_len - 8);
     else if (s.der_ents) foreign = true;           /* DER only: claims entitlements hao cannot read */
-    if (foreign && !apple) {
+    if (foreign && !apple && !hosted) {
         snprintf(why, sizeof why, "%s signature (%s) claims entitlements hao cannot grant; embed it with tools/hao-embed",
                  s.flags & CS_ADHOC_ ? "ad hoc" : "non-Apple", s.ident);
         rc = -1;
@@ -682,12 +777,17 @@ out:
 
 int hao_guest_sig_enforce(int fd, const char *path)
 {
-    return guest_sig_enforce(fd, path, false);
+    return guest_sig_enforce(fd, path, false, false);
 }
 
 int hao_guest_sig_enforce_app(int fd, const char *path)
 {
-    return guest_sig_enforce(fd, path, true);
+    return guest_sig_enforce(fd, path, true, false);
+}
+
+int hao_guest_sig_enforce_hosted(int fd, const char *path)
+{
+    return guest_sig_enforce(fd, path, true, true);
 }
 
 /* ----------------------------------------- guest libraries (libval.c) */
@@ -715,7 +815,7 @@ int hao_guest_sig_image(const hao_slice *sl, const char *path, const char *team,
     bool team_ok = false, tsafe = team && team[0] && strlen(team) < 32;
     for (const char *t = team; tsafe && *t; t++)
         tsafe = (*t >= 'A' && *t <= 'Z') || (*t >= '0' && *t <= '9') || (*t >= 'a' && *t <= 'z');
-    if (sec_verdict(path, sl->cpusubtype, s, &out->apple, tsafe ? team : NULL, &team_ok, w2, sizeof w2) != 0) {
+    if (sec_verdict(path, sl->cpusubtype, s, &out->apple, tsafe ? team : NULL, &team_ok, false, w2, sizeof w2) != 0) {
         snprintf(why, n, "%s", w2);
         return -1;
     }

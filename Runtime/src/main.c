@@ -34,7 +34,7 @@
 
 static void usage(void)
 {
-    fprintf(stderr, "usage: hao [-v|-vv] [--interp] [--stats] [--allow-unsigned] [--arm-app] [--] PROGRAM [ARGS...]\n"
+    fprintf(stderr, "usage: hao [-v|-vv] [--interp] [--stats] [--allow-unsigned] [--arm-app|--hosted-app] [--check-only] [--] PROGRAM [ARGS...]\n"
                     "       hao --aot [--check | --mapped-input] [--cache DIR] [--cpu=baseline|host|HEX] [--] [FILE|FOLDER...] | hao --aot --auto\n"
                     "       hao --defs-check [--no-owner-check] FILE | hao --defs-formats\n"
                     "(internal: use `hao run` / `hao aot`)\n");
@@ -851,6 +851,18 @@ static const char *cli_app_domain(int fd, const char *path, char root[1024])
     if (!(st.st_mode & 0111) || access(canonical, X_OK)) return "untouched app file is not executable";
     const char *end = strstr(canonical, ".app/Contents/");
     if (!end) return "--arm-app requires an executable inside an application bundle";
+    /* A generated Intel bundle may carry its own unmodified ARM app.
+     * Keep the Intel helpers outside the guest library domain. */
+    const char *payload = ".app/Contents/Resources/ArmBridgeOriginal/";
+    const char *aux = ".app/Contents/Helpers/ArmBridgeApps/";
+    if (!strncmp(end, aux, strlen(aux))) {
+        const char *nested = strstr(end + strlen(aux), ".app/Contents/");
+        if (nested && !strncmp(nested, payload, strlen(payload))) end = nested;
+    }
+    if (!strncmp(end, payload, strlen(payload))) {
+        const char *inner = strstr(end + strlen(payload), ".app/Contents/");
+        if (inner) end = inner;
+    }
     size_t len = (size_t)(end - canonical) + strlen(".app");
     if (len >= 1024) return "application path is too long";
     for (uint32_t i = 0; i < _dyld_image_count(); i++) {
@@ -930,7 +942,7 @@ int hao_cli_main(int argc, char **argv, char **envp)
          * (trust.c). HaoExec's "#! /usr/libexec/hao --" line makes the
          * routed file argv[i] after "--", so a file named like an option is
          * still the program. */
-        static const char letters[] = "vVisua";
+        static const char letters[] = "vVisuahp";
         bool on[sizeof letters - 1] = {false};
         int i = 1;
         for (; i < argc && argv[i][0] == '-'; i++) {
@@ -940,6 +952,8 @@ int hao_cli_main(int argc, char **argv, char **envp)
             else if (!strcmp(argv[i], "--stats")) on[3] = true;
             else if (!strcmp(argv[i], "--allow-unsigned")) on[4] = true;
             else if (!strcmp(argv[i], "--arm-app")) on[5] = true;
+            else if (!strcmp(argv[i], "--hosted-app")) on[5] = on[6] = true;
+            else if (!strcmp(argv[i], "--check-only")) on[7] = true;
             else if (!strcmp(argv[i], "--")) { i++; break; }
             else usage();
         }
@@ -965,7 +979,9 @@ int hao_cli_main(int argc, char **argv, char **envp)
     /* The extra handoff letter requests representation only. Eligibility
      * is checked below on the snapshot, regardless of the caller of stage 2. */
     const char *cli_flags = routed ? NULL : getenv("HAO_EXEC_FLAGS");
-    bool arm_app = cli_flags && strchr(cli_flags, 'a');
+    bool check_only = cli_flags && strchr(cli_flags, 'p');
+    bool hosted = cli_flags && strchr(cli_flags, 'h');
+    bool arm_app = hosted || (cli_flags && strchr(cli_flags, 'a'));
     hao_opts_init_cli(getenv("HAO_FLAGS"), cli_flags);
     unsetenv("HAO_EXEC");
     unsetenv("HAO_EXEC_FLAGS");
@@ -992,10 +1008,13 @@ int hao_cli_main(int argc, char **argv, char **envp)
                           cli_app_domain(fd, guest_path, app_root);
         if (why) { close(fd); return refuse(guest_path, "%s", why); }
     }
-    if ((arm_app ? hao_guest_sig_enforce_app(fd, guest_path) : hao_guest_sig_enforce(fd, guest_path)) != 0) {
+    if ((hosted ? hao_guest_sig_enforce_hosted(fd, guest_path) :
+         arm_app ? hao_guest_sig_enforce_app(fd, guest_path) : hao_guest_sig_enforce(fd, guest_path)) != 0) {
         close(fd);
         return 126;
     }
+    // Installation preflight ends before the loader or any guest code runs.
+    if (check_only) { close(fd); return 0; }
     /* HaoExec's interpreter route discards the caller's argv[0]. An
      * instrumented parent carries it as untrusted argument data, bound to
      * the file actually opened here. It never chooses the guest or relaxes

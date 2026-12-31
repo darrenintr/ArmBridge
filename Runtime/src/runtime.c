@@ -5556,7 +5556,11 @@ static bool native_sym(void *h, const char *name, bool flat, uint64_t *addr)
     if (!p) p = native_dlsym(h, sym, flat);
     if (!p && (p = native_bool_spelling(h, name, flat, &alt))) nname = alt;
     if (!p) return false;
-    if (hao_ffi_native(name, p, addr)) {
+    extern bool hao_cxxstr_vtable(const char *, void *, uint64_t *);
+    if (hao_cxxstr_vtable(name, p, addr)) return true;
+    extern bool hao_cxxstr_member(const char *, void *, uint64_t *);
+    if ((!strncmp(name, "__ZN", 4) && hao_cxxstr_member(name, p, addr)) ||
+        hao_ffi_native(name, p, addr)) {
         hao_bridge_bind_trap(name, HAO_BRS_TRAP);
         return true;
     }

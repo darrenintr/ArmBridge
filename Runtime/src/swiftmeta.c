@@ -1424,26 +1424,33 @@ void hao_swiftmeta_image(hao_image *img)
         free(w.e);
         return;
     }
-    size_t t = 0;
-    uint64_t prev = 0, prev_bridge = 0;
-    hao_wx_win win;
-    uint8_t *iw = island_open(isl, size, &win);
-    if (!iw) {
-        st_unplaced += w.n;
-        free(w.e);
-        return;
+    /* A large Swift executable can have more distinct entries than fit
+     * in one 8 MiB W^X window. Stream whole slots in page-aligned chunks.
+     * Do not publish any entry or touch any guest field until all writes
+     * have closed. Include the dynamic tail, initially filled with traps. */
+    const size_t chunk = 1u << 20;
+    size_t next = 0;
+    for (size_t offset = 0; offset < size; offset += chunk) {
+        size_t bytes = size - offset < chunk ? size - offset : chunk;
+        hao_wx_win win;
+        uint8_t *iw = island_open(isl + offset, bytes, &win);
+        if (!iw) {
+            st_unplaced += w.n;
+            free(w.e);
+            return;
+        }
+        size_t used = 0;
+        while (next < w.n && used < bytes) {
+            uint64_t g = w.e[next].target, bridge = w.e[next].bridge;
+            emit_entry(iw + used, g, bridge);
+            do {
+                w.e[next++].target = (uint64_t)(uintptr_t)(isl + offset + used);
+            } while (next < w.n && w.e[next].target == g && w.e[next].bridge == bridge);
+            used += ISLAND_SLOT;
+        }
+        memset(iw + used, 0xcc, bytes - used);
+        island_close(&win, bytes);
     }
-    for (size_t k = 0; k < w.n; k++) {
-        uint64_t g = w.e[k].target;
-        bool different = !k || g != prev || w.e[k].bridge != prev_bridge;
-        if (k && different) t++;
-        if (different) emit_entry(iw + t * ISLAND_SLOT, g, w.e[k].bridge);
-        prev = g;
-        prev_bridge = w.e[k].bridge;
-        w.e[k].target = (uint64_t)(uintptr_t)(isl + t * ISLAND_SLOT);   /* now: the entry */
-    }
-    memset(iw + nt * ISLAND_SLOT, 0xcc, size - nt * ISLAND_SLOT);
-    island_close(&win, size);
     /* publish the island before any field points at it */
     islands[slot].lo = (uint64_t)(uintptr_t)isl;
     islands[slot].hi = (uint64_t)(uintptr_t)isl + nt * ISLAND_SLOT;

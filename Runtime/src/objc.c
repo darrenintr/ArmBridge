@@ -18,12 +18,16 @@
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <mach/mach_time.h>
+#include <limits.h>
 #include <pthread.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <unistd.h>
 
 struct objc_image_info { uint32_t version, flags; };
 extern Class objc_readClassPair(Class cls, const struct objc_image_info *info);
@@ -1247,7 +1251,7 @@ typedef struct { id receiver; Class super_class; } objc_super_t;
  * arguments and the SDK's NS_FORMAT_FUNCTION types the slots from the format
  * (tests/guest/objcva.sh, section nsformat).
  */
-enum { VA_ARRAY = 1, VA_DICT, VA_FORMAT_ARGS, VA_FORMAT_LAST };
+enum { VA_ARRAY = 1, VA_DICT, VA_FORMAT_ARGS, VA_FORMAT_LAST, VA_APPEND };
 #define VA_LIST_MAX ((size_t)1 << 24)   /* objects of a nil-terminated list read at most (128 MB of guest stack) */
 /* The SDK's declaring class and method kind are part of each contract.
  * A selector is shared globally: CalendarFoundation's fixed-argument NSDate
@@ -1265,6 +1269,10 @@ enum { VA_ARRAY = 1, VA_DICT, VA_FORMAT_ARGS, VA_FORMAT_LAST };
  * the structs of callback pointers an API takes, so a scan of the SDK
  * headers could generate them as fmtattr_gen.inc and enumabi_gen.inc are.) */
 static const struct { const char *sel; int kind; const char *vsel; const char *owner; bool class_method; } va_sels[] = {
+    // Some Intel Foundation class clusters implement this with a prologue
+    // that has no recognizable va_start. The public API fixes the three
+    // named arguments. Forward to the receiver's actual implementation.
+    {"appendFormat:", VA_APPEND, NULL, "NSMutableString", false},
     {"arrayWithObjects:", VA_ARRAY, "arrayWithObjects:count:", "NSArray", true},
     {"initWithObjects:", VA_ARRAY, "initWithObjects:count:", "NSArray", false},
     {"initWithObjects:", VA_ARRAY, "initWithObjects:count:", "NSSet", false},
@@ -1452,7 +1460,7 @@ static int va_plan(Class cls, SEL sel, IMP imp, SEL *vs, int *nnamed)
              * bypass a native override. Inherited implementations compare
              * equal; overrides keep their own dispatch/variadic inference. */
             Method contract = class_getInstanceMethod(owner, sel);
-            if (!contract || method_getImplementation(contract) != imp) continue;
+            if (!contract || (va_sels[k].kind != VA_APPEND && method_getImplementation(contract) != imp)) continue;
             kind = va_sels[k].kind;
             vsel = va_sels[k].vsel;
             break;
@@ -1674,11 +1682,13 @@ static SEL sel_vwb, sel_vwt, sel_iwb, sel_gv, sel_gvs, sel_objctype;   /* NSValu
 static IMP imp_root_fts;
 static Class cls_invocation;
 static SEL bundle_is_loaded;
+static SEL workspace_open_app;
 static void msgsend_init(void)   /* before the first guest objc_msgSend: its import's binding */
 {
     for (size_t k = 0; k < sizeof va_sels / sizeof *va_sels; k++)   /* published by sel_setarg's release below */
         __atomic_store_n(&va_sel_cache[k], sel_registerName(va_sels[k].sel), __ATOMIC_RELAXED);
     bundle_is_loaded = sel_registerName("isLoaded");
+    workspace_open_app = sel_registerName("openApplicationAtURL:configuration:completionHandler:");
     sel_fts = sel_registerName("forwardingTargetForSelector:");
     imp_root_fts = class_getMethodImplementation(objc_getClass("NSObject"), sel_fts);
     sel_msfs = sel_registerName("methodSignatureForSelector:");
@@ -1992,6 +2002,84 @@ static void msg_rec_make(msg_record *r, hao_thread *t, id recv, Class cls, SEL s
     r->va_f = (uint8_t)f;
 }
 
+static bool workspace_real_path(const char *path, bool directory)
+{
+    char real[PATH_MAX];
+    struct stat st;
+    if (!realpath(path, real) || strcmp(path, real) || lstat(path, &st)) return false;
+    return directory ? S_ISDIR(st.st_mode) : S_ISREG(st.st_mode) && !access(path, X_OK);
+}
+
+/* Match the signed guest's direct Helpers child to the same name in its wrapper.
+ * Comparing realpath with the input rejects symlink components and parent traversal. */
+static bool workspace_helper_path(const char *guest, const char *requested, char replacement[PATH_MAX])
+{
+    static const char payload[] = ".app/Contents/Resources/ArmBridgeOriginal/";
+    static const char executable[] = ".app/Contents/MacOS/";
+    static const char helpers[] = "/Contents/Helpers/";
+    if (guest[0] != '/') return false;
+    const char *outer = NULL;
+    for (const char *p = guest; (p = strstr(p, payload)); p += sizeof payload - 1) outer = p;
+    if (!outer || outer[-1] == '/') return false;
+    const char *source = outer + sizeof payload - 1;
+    const char *contents = strchr(source, '/');
+    if (!contents || contents - source <= 4 || strncmp(contents - 4, executable, sizeof executable - 1)) return false;
+    const char *entry = contents - 4 + sizeof executable - 1;
+    if (!*entry || strchr(entry, '/')) return false;
+
+    size_t source_end = (size_t)(contents - guest);
+    if (strncmp(requested, guest, source_end) || strncmp(requested + source_end, helpers, sizeof helpers - 1)) return false;
+    const char *name = requested + source_end + sizeof helpers - 1;
+    size_t length = strlen(name);
+    if (length <= 4 || strchr(name, '/') || strcmp(name + length - 4, ".app")) return false;
+    if (!workspace_real_path(guest, false) || !workspace_real_path(requested, true)) return false;
+
+    int n = snprintf(replacement, PATH_MAX, "%.*s/Contents/Helpers/ArmBridgeApps/%s", (int)(outer + 4 - guest), guest, name);
+    if (n < 0 || n >= PATH_MAX || !workspace_real_path(replacement, true)) return false;
+    char launcher[PATH_MAX];
+    n = snprintf(launcher, sizeof launcher, "%s/Contents/MacOS/ArmBridgeHost", replacement);
+    return n >= 0 && n < PATH_MAX && workspace_real_path(launcher, false);
+}
+
+static bool workspace_is_instance(Class cls, Class base)
+{
+    if (!base) return false;
+    while (cls && cls != base) cls = class_getSuperclass(cls);
+    return cls != NULL;
+}
+
+static id workspace_helper_url(Class cls, SEL sel, IMP imp, id url)
+{
+    extern char hao_guest_image_path[1024];   /* kernel path of the opened guest executable (main.c) */
+    if (!url || !hao_main_image || !hao_app_domain_root[0] || !hao_guest_image_path[0]) return nil;
+    Class workspace = objc_lookUpClass("NSWorkspace");
+    Dl_info method_image;
+    if (!workspace_is_instance(cls, workspace) || imp != class_getMethodImplementation(workspace, sel) ||
+        !dladdr((const void *)imp, &method_image) || !method_image.dli_fname ||
+        strcmp(method_image.dli_fname, "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit") ||
+        method_image.dli_saddr != (const void *)imp || !method_image.dli_sname ||
+        strcmp(method_image.dli_sname, "-[NSWorkspace openApplicationAtURL:configuration:completionHandler:]")) return nil;
+
+    Class url_class = objc_lookUpClass("NSURL");
+    if (!workspace_is_instance(object_getClass(url), url_class)) return nil;
+    url = msg0(url, "absoluteURL");
+    if (!((BOOL (*)(id, SEL))objc_msgSend)(url, sel_registerName("isFileURL")) ||
+        msg0(url, "query") || msg0(url, "fragment") ||
+        msg0(url, "user") || msg0(url, "password") || msg0(url, "port")) return nil;
+    id host = msg0(url, "host");
+    const char *hostname = host ? ((const char *(*)(id, SEL))objc_msgSend)(host, sel_registerName("UTF8String")) : "";
+    if (!hostname || (*hostname && strcasecmp(hostname, "localhost"))) return nil;
+
+    char requested[PATH_MAX], replacement[PATH_MAX];
+    SEL file_path = sel_registerName("getFileSystemRepresentation:maxLength:");
+    if (!((BOOL (*)(id, SEL, char *, size_t))objc_msgSend)(url, file_path, requested, sizeof requested) ||
+        !workspace_helper_path(hao_guest_image_path, requested, replacement)) return nil;
+    SEL file_url = sel_registerName("fileURLWithFileSystemRepresentation:isDirectory:relativeToURL:");
+    id redirected = ((id (*)(id, SEL, const char *, BOOL, id))objc_msgSend)((id)url_class, file_url, replacement, YES, nil);
+    if (redirected) HAO_LOG(1, "NSWorkspace: redirected embedded helper %s to %s\n", requested, replacement);
+    return redirected;
+}
+
 /* What a guest message reached (the counters hao_bridge_stats reports) */
 enum { MSG_NIL, MSG_GUEST, MSG_NATIVE };
 
@@ -2052,6 +2140,10 @@ static int msgsend(hao_thread *t, uint64_t kind)
             return msgsend(t, 0);
         }
     }
+    if (__builtin_expect(sel && sel == workspace_open_app, 0) && !hao_bridge_in_signal_handler(t)) {
+        id url = workspace_helper_url(cls, sel, imp, (id)(uintptr_t)c->x[2]);
+        if (url) c->x[2] = (uint64_t)(uintptr_t)url;
+    }
     /* the method's facts: its record (msg_record), else derived now and kept when they may be */
     bool keep = !hao_opt.no_objc_record && imp != _objc_msgForward && imp != (IMP)_objc_msgForward_stret;
     /* the epoch first: a record is current at it only if its types were found after it was read */
@@ -2081,7 +2173,11 @@ static int msgsend(hao_thread *t, uint64_t kind)
     if (r->va_candidate) {   /* whether a recipe applies depends on the class's methods now */
         SEL vs = NULL;
         int named = 0, kind = va_plan(cls, sel, imp, &vs, &named);
-        if (kind) {
+        if (kind == VA_APPEND) {
+            // Unlike sibling substitutions, dispatch even native overrides
+            // through their own IMP after checking the method encoding.
+            if (msgsend_varsniff_with(t, cls, sel, imp, r->enc, 3, 0, false)) return MSG_NATIVE;
+        } else if (kind) {
             va_run(c, recv, cls, sel, imp, kind, vs, named);
             hao_objc_enum_result(c, enum_result);
             return MSG_NATIVE;

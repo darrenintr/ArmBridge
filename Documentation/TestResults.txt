@@ -1,0 +1,47 @@
+Clean local build and test suite, Intel macOS 26.7.4 (25G429)
+PASS: direct installation, idempotent reinstall, intact payload, and headless probe
+PASS: DMG installation, idempotence across sources, symlink filtering, and ambiguity rejection
+PASS: same-name app and destination symlinks preserved
+PASS: preflight without execution and rejection of substituted runtime library
+PASS: modified and re-signed payloads refused
+PASS: NSMutableString variadic character, number, object and spilled arguments
+PASS: std::string
+PASS: std::ostringstream
+PASS: std::stringstream output and readback
+PASS: Foundation bundle, URL query and UTC date
+PASS: SwiftUI layout, binding and color
+PASS: baseline, settled copies, rename, retry, updates, and direct inbox-only disk image detection
+PASS: all local tests
+
+Live inbox, signature and executable comparison
+Thu Dec 31 15:05:54 HKT 2026
+Image has 232654930 bytes
+Thu Dec 31 15:07:11 HKT 2026
+Identifier=dev.local.ArmBridge.app.d5c60f78325b983006ccc209
+Format=app bundle with Mach-O thin (x86_64)
+CDHash=ee59b032c9e24a8e864925e72c2f36801b82b507
+TeamIdentifier=not set
+Identifier=com.google.GeminiMacOS
+Format=app bundle with Mach-O thin (arm64)
+CDHash=f4e745d6212bdd9cec5297dd15831ec4cbf658b7
+TeamIdentifier=EQHXZ8M8AV
+Identifier=dev.local.ArmBridge.app.d85bd8ad069b56295a42236e
+Format=app bundle with Mach-O thin (x86_64)
+CDHash=03f7356eccf1a9f8ac515868adea539bc0cc8990
+TeamIdentifier=not set
+PASS: inbox -> notarized package -> signed Intel host and helper
+
+Installed application, PID continuity and WindowServer observations
+T+ 28 PID 37510 helper_running True login_window True
+T+ 44 PID 37510 helper_running True login_window True
+T+ 60 PID 37510 helper_running True login_window True
+T+ 76 PID 37510 helper_running True login_window True
+T+ 92 PID 37510 helper_running True login_window True
+T+ 108 PID 37510 helper_running True login_window True
+T+ 123 PID 37510 helper_running True login_window True
+T+ 139 PID 37510 helper_running True login_window True
+T+ 155 PID 37510 helper_running True login_window True
+T+ 171 PID 37510 helper_running True login_window True
+T+ 187 PID 37510 helper_running True login_window True
+Monitor ended test at 192 sec
+Stopped auxiliary test process

@@ -275,6 +275,7 @@ void hao_opts_init_cli(const char *flags, const char *argv_flags);
 int hao_guest_sig_enforce(int fd, const char *path);
 /* Explicit untouched-app developer route: no identity or entitlement emulation. */
 int hao_guest_sig_enforce_app(int fd, const char *path);
+int hao_guest_sig_enforce_hosted(int fd, const char *path);
 /* A main executable whose verified signature s requires library validation:
  * the switches that add code or trust (HAO_CACHE, HAO_GUEST_ROOT,
  * HAO_IF_DIR, HAO_ASYNC_CONTRACT_LIBRARY, HAO_TRUST_LIST) are cleared, each

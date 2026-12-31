@@ -311,6 +311,12 @@ static void trap_gvar(hao_thread *t, uint64_t idx)
 typedef struct { const char *name; const char *enc; } sigdb_ent;
 #define AUDIT_TOKEN "{?=[8I]}"   /* audit_token_t: 32 bytes, by reference on arm64, on the stack on x86_64 */
 static const sigdb_ent sigdb[] = {
+    /* malloc/malloc.h: five size_t fields, ARM sret in x8. */
+    {"_mstats", "{mstats=QQQQQ}"},
+    /* libc++ fpos<mbstate_t> is a 136-byte, 8-aligned by-value object.
+     * ARM supplies its address, Intel expects a copy on the stack. */
+    {"__ZNSt3__113basic_istreamIcNS_11char_traitsIcEEE5seekgENS_4fposI11__mbstate_tEE", "^v^v{fpos=[17Q]}"},
+    {"__ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEE5seekpENS_4fposI11__mbstate_tEE", "^v^v{fpos=[17Q]}"},
     {"_audit_token_to_pid", "i" AUDIT_TOKEN}, {"_audit_token_to_pidversion", "i" AUDIT_TOKEN},
     {"_audit_token_to_asid", "i" AUDIT_TOKEN}, {"_audit_token_to_auid", "I" AUDIT_TOKEN},
     {"_audit_token_to_euid", "I" AUDIT_TOKEN}, {"_audit_token_to_ruid", "I" AUDIT_TOKEN},
