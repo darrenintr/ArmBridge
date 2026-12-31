@@ -1093,10 +1093,11 @@ static inline __attribute__((always_inline)) void native_step_with(hao_seg *seg,
     }
     /* guest function pointers and blocks passed to native code get thunks:
      * in the argument slots the plan names, or in all of them */
-    unsigned mask = p && (p->flags & HAO_PLAN_MASKED) ? p->argmask : HAO_BR_SCAN_ALL;
-    bool swiftfn = (p && p->swiftfn) || native_swift_symbol(pc);
+    unsigned mask = hao_call_argmask(p, t);
+    bool swiftfn = mask && ((p && p->swiftfn) || native_swift_symbol(pc));
     seg->async_target = expected_async_resume(seg, p);
-    hao_thunk_native_args_mask(t, mask, swiftfn);
+    if (mask) hao_thunk_native_args_mask(t, mask, swiftfn);
+    else hao_swift_objects_args(t);
     /* With no possible stack callbacks every slot would be skipped. The
      * actual call still packs its arguments in native_call below. */
     if (swiftfn && (mask >> 8)) swift_stack_args(t, pc, p, mask);
@@ -1150,6 +1151,7 @@ static inline __attribute__((always_inline)) void native_step_with(hao_seg *seg,
  * step function between them. 1 when the guard stopped an exception (as hao_eh_guard). */
 static inline __attribute__((always_inline)) long raw_call(hao_seg *seg, unsigned mask)
 {
+    _Static_assert(HAO_RAW_UNARY_BIT == 0x10000, "bridge_x86_64.S unary guard bit");
     hao_thread *t = seg->t;
     hao_cpu *c = &t->cpu;
     uint64_t outer_target = t->native_target;
@@ -1172,15 +1174,22 @@ static inline __attribute__((always_inline)) int native_from_code(hao_cpu *c)
     c->host_scratch[HAO_SCRATCH_IN_GUEST] = 0;
     if (x1) c->x[1] = x1;
     c->pc = target;
-    seg->nc_hit = true;
-    seg->nc_plan = plan;
-    seg->nc_target = target;
-    seg->nc_key = 0;
     bool raw = plan && plan->raw && plan->cls == HAO_BR_EXACT && !plan->swiftfn && !plan->redirect &&
                !t->swift_values && !__builtin_expect(hao_bridge_counting, 0) && hao_verbose <= 2 &&
                !__builtin_expect(hao_opt.metadata_count, 0);
-    long landed = raw ? raw_call(seg, plan->argmask) : hao_eh_guard(native_step, seg, HAO_GUARD_NATIVE);
-    seg->nc_hit = false;
+    long landed;
+    if (raw) {
+        unsigned mask = plan->argmask;
+        if (!mask && plan->raw == HAO_RAW_UNARY) mask = HAO_RAW_UNARY_BIT;
+        landed = raw_call(seg, mask);
+    } else {
+        seg->nc_hit = true;
+        seg->nc_plan = plan;
+        seg->nc_target = target;
+        seg->nc_key = 0;
+        landed = hao_eh_guard(native_step, seg, HAO_GUARD_NATIVE);
+        seg->nc_hit = false;
+    }
     t->cpu_saves_n = seg->cpu_saves_at_entry;   /* also when an exception skipped a callback's pop */
     if (t->seg != seg) {
         hao_diag_prefix(HAO_DIAG);

@@ -18,6 +18,8 @@ Tests/DockIcon.sh
 Tests/CLI.sh
 Tests/MemoryPerf.sh
 Tests/ArcPerf.sh
+Tests/SwiftArc.sh
+Tests/SwiftTag.sh
 Tests/SwiftRegisterArgs.sh
 Tests/ObservedValues.sh
 Tests/ReturnCache.sh

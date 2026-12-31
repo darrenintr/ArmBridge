@@ -27,6 +27,7 @@
 #define CPU_BRIDGE_FN  0x1E8
 #define CPU_NATIVE_POP 0x1F0
 #define HAO_RETURN_MAGIC 0x00007ffffffff000   /* include/hao/runtime.h */
+#define HAO_RAW_UNARY_BIT 0x10000             /* include/hao/bridge.h */
 
     .text
     .globl _hao_native_call
@@ -472,8 +473,9 @@ Lguard_pad:                     /* landing pad: registers restored by the unwind
 /*
  * long hao_eh_guard_raw(hao_seg *seg, hao_thread *t, hao_cpu *c, uint64_t fn, unsigned mask)
  * hao_eh_guard(raw step, seg, HAO_GUARD_NATIVE) without the step function: in
- * the guard, prepare object and block arguments, then fn(c->x[0..5]) with its result
- * stored to c->x[0]; returns 0. The frame is hao_eh_guard's (rbp, then rbx =
+ * the guard, prepare object and block arguments, then fn(c->x[0..5]) (or just
+ * x0 for a known unary entry) with its result stored to c->x[0]; returns 0.
+ * The frame is hao_eh_guard's (rbp, then rbx =
  * seg and r12 = kind, which the personality reads), with c and fn kept below
  * it, so the landing pad the personality installs (hao_eh_guard_pad) unwinds
  * it as well: it resets rsp from rbp and returns 1 to this function's caller.
@@ -497,6 +499,8 @@ _hao_eh_guard_raw:
     pushq %rdx                  /* c  at -24(%rbp) */
     pushq %rcx                  /* fn at -32(%rbp); rsp 16-aligned */
     movq  %rsi, %rdi
+    cmpl  $HAO_RAW_UNARY_BIT, %r8d
+    je    Lraw_unary
     testl %r8d, %r8d
     jz    Lraw_plain
     movl  %r8d, %esi            /* callback mask; ARC may receive a guest block */
@@ -507,13 +511,19 @@ Lraw_plain:
     callq _hao_swift_objects_raw_args
 Lraw_prepared:
     movq  -24(%rbp), %r10
-    movq  -32(%rbp), %rax
     movq  0(%r10), %rdi
     movq  8(%r10), %rsi
     movq  16(%r10), %rdx
     movq  24(%r10), %rcx
     movq  32(%r10), %r8
     movq  40(%r10), %r9
+    jmp   Lraw_invoke
+Lraw_unary:
+    callq _hao_swift_object_raw_arg
+    movq  -24(%rbp), %r10
+    movq  0(%r10), %rdi
+Lraw_invoke:
+    movq  -32(%rbp), %rax
     callq *%rax
     movq  -24(%rbp), %r10
     movq  %rax, 0(%r10)

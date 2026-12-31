@@ -311,6 +311,12 @@ void hao_swift_objects_raw_args(hao_thread *t)
     if (maybe_object(t->cpu.x[1], lo, hi)) prepare(t, t->cpu.x[1]);
 }
 
+/* A proven unary Swift ARC entry only takes the object in x0. */
+void hao_swift_object_raw_arg(hao_thread *t)
+{
+    prepare(t, t->cpu.x[0]);
+}
+
 void hao_swift_objects_args(hao_thread *t)
 {
     if (!__atomic_load_n(&object_count, __ATOMIC_RELAXED)) return;

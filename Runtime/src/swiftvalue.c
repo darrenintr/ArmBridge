@@ -1205,14 +1205,11 @@ static const void *enum_storage(const void *type)
     }
     return NULL;
 }
-static bool handle(hao_thread *t, const entry *e)
+enum { VALUE_TRANSFER_SLOTS = (1u << 2) | (1u << 4),
+       VALUE_WRITE_SLOTS = VALUE_TRANSFER_SLOTS | (1u << 0) | (1u << 3) | (1u << 5) };
+static bool handle(hao_thread *t, const entry *e, bool destroy, bool transfer)
 {
     hao_cpu *c = &t->cpu;
-    unsigned transfers = (1u << 2) | (1u << 4);
-    unsigned writes = transfers | (1u << 0) | (1u << 3) | (1u << 5);
-    bool destroy = (e->slots & (1u << 1)) && c->x[1] == (uint64_t)(uintptr_t)e->type;
-    bool transfer = (e->slots & writes) && c->x[2] == (uint64_t)(uintptr_t)e->type;
-    if (!destroy && !transfer) return false;
     const void *root = t->swift_values->plan->type;
 #define DECLINE(type,why,walked,value) do { decline(type,why,walked,value,root,c->x[30],e->pc); return false; } while (0)
     /* initializeBufferWithCopyOfBuffer(dest, src, type) (ValueWitness.def):
@@ -1246,7 +1243,7 @@ static bool handle(hao_thread *t, const entry *e)
         for (int i = 0; i < n; ++i) foreign |= old[i].bits != old[i].receiver_bits;
     }
     if (!foreign) return false;   /* every nil already in the receiving encoding: identical */
-    if (assignment || (!destroy && (e->slots & ~transfers))) DECLINE(e->type,"unsupported assignment or ownership alias",NULL,NULL);
+    if (assignment || (!destroy && (e->slots & ~VALUE_TRANSFER_SLOTS))) DECLINE(e->type,"unsupported assignment or ownership alias",NULL,NULL);
     empty_plan empty;
     bool nil = discover_empty_plan(e->type,&empty);
     if (nil) {
@@ -1303,24 +1300,32 @@ static bool handle(hao_thread *t, const entry *e)
     return true;
 }
 #undef DECLINE
+/* Only a matching witness can call native reflection or run a guest callback.
+ * Keep the CPU snapshot and conversion scratch off the dispatch path. */
+static __attribute__((noinline)) bool handle_matched_value(hao_thread *t, const entry *e, bool destroy, bool transfer)
+{
+    hao_cpu saved = t->cpu;
+    bool done = handle(t,e,destroy,transfer);
+    t->cpu = saved;
+    if (done) { t->native_calls++; t->cpu.pc = saved.x[30]; }
+    return done;
+}
 bool hao_swift_value_native(hao_thread *t, uint64_t pc)
 {
     hao_swift_value_scope *scope = t->swift_values;
     if (!scope) return false;
-    /* Preserve pending ABI across native reflection/tag callbacks. Index only
-     * this activation; a nested typed callback owns its own complete plan. */
-    hao_cpu saved = t->cpu;
+    /* Index only this activation. A nested typed callback owns its own plan. */
     const plan *p = scope->plan;
     unsigned lo = 0, hi = p->count;
     while (lo < hi) { unsigned mid = lo + (hi - lo) / 2; if (p->entries[mid].pc < pc) lo = mid + 1; else hi = mid; }
-    bool done = false;
     for (unsigned i = lo; i < p->count && p->entries[i].pc == pc; ++i) {
-        t->cpu = saved;
-        if (handle(t,p->entries + i)) { done = true; break; }
+        const entry *e = p->entries + i;
+        uint64_t metadata = (uint64_t)(uintptr_t)e->type;
+        bool destroy = (e->slots & (1u << 1)) && t->cpu.x[1] == metadata;
+        bool transfer = (e->slots & VALUE_WRITE_SLOTS) && t->cpu.x[2] == metadata;
+        if ((destroy || transfer) && handle_matched_value(t,e,destroy,transfer)) return true;
     }
-    t->cpu = saved;
-    if (done) { t->native_calls++; t->cpu.pc = saved.x[30]; }
-    return done;
+    return false;
 }
 typedef struct { int count; empty_patch p[64]; } witness_patches;
 static void witness_walk(const void *type, const void *value, witness_patches *w, const char *why, uint64_t lr, uint64_t pc);
@@ -1947,7 +1952,8 @@ void hao_swift_struct_layout_done(void *metadata, uint64_t n, const void *const 
  * the native encoding stays: its readers are native witnesses, also those
  * reached from native code that holds an enclosing guest struct, which no
  * conversion sees. */
-static void witness_to_guest(hao_thread *t, const void *type, void *value, const char *why, uint64_t lr, uint64_t pc)
+static __attribute__((noinline)) void witness_to_guest(hao_thread *t, const void *type, void *value,
+                                                       const char *why, uint64_t lr, uint64_t pc)
 {
     witness_patches w;
     w.count = certified_patches(type,value,w.p,64,1 | HAO_SV_SOURCE_NATIVE,guest_layout,why,type,lr,pc);   /* native-made */
@@ -2624,6 +2630,91 @@ static bool string_single_payload(hao_thread *t, unsigned slot, const void *type
     return true;
 }
 
+/* Only a matched witness that needs certification allocates conversion scratch. */
+static __attribute__((noinline)) bool call_native_witness(hao_thread *t, uint64_t pc, unsigned slot,
+                                                         const void *type, const void *walked)
+{
+    hao_cpu *c = &t->cpu;
+    const witnesses *v = vwt(walked);
+    void *dest = (void *)(uintptr_t)c->x[0], *src = (void *)(uintptr_t)c->x[1];
+    bool borrowed_src = slot == 0 || slot == 2 || slot == 3;
+    bool two = slot <= 5 && slot != 1;
+    _Alignas(16) unsigned char local[512];
+    void *scratch = NULL;
+    witness_patches in, old;
+    in.count = old.count = 0;
+    const char *why = "unresolved active representation (guest call of a native witness)";
+    uint64_t lr = c->x[30];
+    if (slot == 6 || slot == 11) {                        /* borrowed value: x0 */
+        witness_walk(walked,dest,&in,why,lr,pc);
+        if (in.count > 0) {
+            scratch = v->size <= sizeof local ? local : malloc((size_t)v->size);
+            if (!scratch) { decline(walked,"scratch allocation",NULL,NULL,walked,lr,pc); return false; }
+            memcpy(scratch,dest,(size_t)v->size);
+            witness_encode(scratch,&in);
+        }
+    } else if (two) {
+        witness_walk(type,src,&in,why,lr,pc);
+        if (slot == 3 || slot == 5) witness_walk(type,dest,&old,"unresolved assignment destination",lr,pc);
+        if (in.count > 0 && borrowed_src) {
+            scratch = v->size <= sizeof local ? local : malloc((size_t)v->size);
+            if (!scratch) { decline(type,"scratch allocation",NULL,NULL,type,lr,pc); return false; }
+            memcpy(scratch,src,(size_t)v->size);
+            witness_encode(scratch,&in);
+        } else witness_encode(src,&in);                    /* owned by the callee */
+        witness_encode(dest,&old);                         /* after the last refusal point: never half converted */
+    } else if (slot == 1 || slot == 12) {
+        witness_walk(type,dest,&in,why,lr,pc);
+        if (slot == 1 && in.count > 0 && !(vwt(type)->flags & WITNESS_NON_BITWISE_TAKABLE) &&
+            hao_image_sealed_at((uint64_t)(uintptr_t)dest, (size_t)v->size)) {
+            /* a static value in read-only constant data: destroyed as a converted copy (ARRAY_DESTROY) */
+            scratch = v->size <= sizeof local ? local : malloc((size_t)v->size);
+            if (!scratch) { decline(type,"scratch allocation",NULL,NULL,type,lr,pc); return false; }
+            memcpy(scratch,dest,(size_t)v->size);
+            witness_encode(scratch,&in);
+        } else witness_encode(dest,&in);
+    }
+    typedef void *SWIFT ptr3_fn(void *, void *, const void *);
+    typedef void SWIFT void2_fn(void *, const void *);
+    typedef unsigned SWIFT tag_fn(const void *, const void *);
+    typedef unsigned SWIFT single_get_fn(const void *, unsigned, const void *);
+    typedef void SWIFT single_store_fn(void *, unsigned, unsigned, const void *);
+    typedef void SWIFT inject_fn(void *, unsigned, const void *);
+    void *f = (void *)(uintptr_t)pc;
+    uint64_t result = c->x[0];
+    switch (slot) {
+    case 0: case 2: case 3: case 4: case 5:
+        result = (uint64_t)(uintptr_t)((ptr3_fn *)f)(dest,scratch ? scratch : src,type);
+        witness_restore_produced(t,dest,&in);              /* the source's encoding */
+        break;
+    case 1: ((void2_fn *)f)(scratch ? scratch : dest,type); break;
+    case 6: result = ((single_get_fn *)f)(scratch ? scratch : dest,(unsigned)c->x[1],type); break;
+    case 7:   /* case 0 is the payload: no nil is made, its encoding stays */
+        ((single_store_fn *)f)(dest,(unsigned)c->x[1],(unsigned)c->x[2],type);
+        if ((unsigned)c->x[1]) witness_to_guest(t,walked,dest,"made nil has unresolved active representation",c->x[30],pc);
+        break;
+    case 11: result = ((tag_fn *)f)(scratch ? scratch : dest,type); break;
+    case 12: ((void2_fn *)f)(dest,type); witness_restore_produced(t,dest,&in); break;
+    case 13:
+        ((inject_fn *)f)(dest,(unsigned)c->x[1],type);
+        if ((unsigned)c->x[1]) witness_to_guest(t,type,dest,"made nil has unresolved active representation",c->x[30],pc);
+        break;
+    default: return false;
+    }
+    if (scratch && scratch != local) free(scratch);
+    if (hao_opt.bridge_check) {
+        if (in.count) {   /* what was patched, and from where */
+            type_name n = name_of(type);
+            fprintf(HAO_DIAG,"hao: Swift Optional witness slot=%u metadata=%p patches=%d type=%.*s lr=%#llx\n",slot,type,in.count,
+                    (int)n.length,n.text,(unsigned long long)c->x[30]);
+        } else fprintf(HAO_DIAG,"hao: Swift Optional witness slot=%u metadata=%p patches=%d\n",slot,type,in.count);
+    }
+    c->x[0] = result;
+    t->native_calls++;
+    c->pc = c->x[30];
+    return true;
+}
+
 bool hao_swift_witness_native(hao_thread *t, uint64_t pc)
 {
     hao_cpu *c = &t->cpu;
@@ -2651,7 +2742,6 @@ bool hao_swift_witness_native(hao_thread *t, uint64_t pc)
             if (!walked) { decline(type,"Optional metadata unavailable",NULL,NULL,type,c->x[30],pc); return false; }
         }
         if (!witness_affected(walked,c->x[30],pc)) return false;
-        const witnesses *v = vwt(walked);
         if (slot == 0 && (vwt(type)->flags & 0x00020000)) {
             /* An out-of-line buffer holds a box pointer: copying the buffer
              * retains the box, which only the native runtime and the
@@ -2659,83 +2749,7 @@ bool hao_swift_witness_native(hao_thread *t, uint64_t pc)
             pass_note(type,HAO_SV_PASS_OWNED);
             return false;
         }
-        void *dest = (void *)(uintptr_t)c->x[0], *src = (void *)(uintptr_t)c->x[1];
-        bool borrowed_src = slot == 0 || slot == 2 || slot == 3;
-        bool two = slot <= 5 && slot != 1;
-        _Alignas(16) unsigned char local[512];
-        void *scratch = NULL;
-        witness_patches in, old;
-        in.count = old.count = 0;
-        const char *why = "unresolved active representation (guest call of a native witness)";
-        uint64_t lr = c->x[30];
-        if (slot == 6 || slot == 11) {                        /* borrowed value: x0 */
-            witness_walk(walked,dest,&in,why,lr,pc);
-            if (in.count > 0) {
-                scratch = v->size <= sizeof local ? local : malloc((size_t)v->size);
-                if (!scratch) { decline(walked,"scratch allocation",NULL,NULL,walked,lr,pc); return false; }
-                memcpy(scratch,dest,(size_t)v->size);
-                witness_encode(scratch,&in);
-            }
-        } else if (two) {
-            witness_walk(type,src,&in,why,lr,pc);
-            if (slot == 3 || slot == 5) witness_walk(type,dest,&old,"unresolved assignment destination",lr,pc);
-            if (in.count > 0 && borrowed_src) {
-                scratch = v->size <= sizeof local ? local : malloc((size_t)v->size);
-                if (!scratch) { decline(type,"scratch allocation",NULL,NULL,type,lr,pc); return false; }
-                memcpy(scratch,src,(size_t)v->size);
-                witness_encode(scratch,&in);
-            } else witness_encode(src,&in);                    /* owned by the callee */
-            witness_encode(dest,&old);                         /* after the last refusal point: never half converted */
-        } else if (slot == 1 || slot == 12) {
-            witness_walk(type,dest,&in,why,lr,pc);
-            if (slot == 1 && in.count > 0 && !(vwt(type)->flags & WITNESS_NON_BITWISE_TAKABLE) &&
-                hao_image_sealed_at((uint64_t)(uintptr_t)dest, (size_t)v->size)) {
-                /* a static value in read-only constant data: destroyed as a converted copy (ARRAY_DESTROY) */
-                scratch = v->size <= sizeof local ? local : malloc((size_t)v->size);
-                if (!scratch) { decline(type,"scratch allocation",NULL,NULL,type,lr,pc); return false; }
-                memcpy(scratch,dest,(size_t)v->size);
-                witness_encode(scratch,&in);
-            } else witness_encode(dest,&in);
-        }
-        typedef void *SWIFT ptr3_fn(void *, void *, const void *);
-        typedef void SWIFT void2_fn(void *, const void *);
-        typedef unsigned SWIFT tag_fn(const void *, const void *);
-        typedef unsigned SWIFT single_get_fn(const void *, unsigned, const void *);
-        typedef void SWIFT single_store_fn(void *, unsigned, unsigned, const void *);
-        typedef void SWIFT inject_fn(void *, unsigned, const void *);
-        void *f = (void *)(uintptr_t)pc;
-        uint64_t result = c->x[0];
-        switch (slot) {
-        case 0: case 2: case 3: case 4: case 5:
-            result = (uint64_t)(uintptr_t)((ptr3_fn *)f)(dest,scratch ? scratch : src,type);
-            witness_restore_produced(t,dest,&in);              /* the source's encoding */
-            break;
-        case 1: ((void2_fn *)f)(scratch ? scratch : dest,type); break;
-        case 6: result = ((single_get_fn *)f)(scratch ? scratch : dest,(unsigned)c->x[1],type); break;
-        case 7:   /* case 0 is the payload: no nil is made, its encoding stays */
-            ((single_store_fn *)f)(dest,(unsigned)c->x[1],(unsigned)c->x[2],type);
-            if ((unsigned)c->x[1]) witness_to_guest(t,walked,dest,"made nil has unresolved active representation",c->x[30],pc);
-            break;
-        case 11: result = ((tag_fn *)f)(scratch ? scratch : dest,type); break;
-        case 12: ((void2_fn *)f)(dest,type); witness_restore_produced(t,dest,&in); break;
-        case 13:
-            ((inject_fn *)f)(dest,(unsigned)c->x[1],type);
-            if ((unsigned)c->x[1]) witness_to_guest(t,type,dest,"made nil has unresolved active representation",c->x[30],pc);
-            break;
-        default: return false;
-        }
-        if (scratch && scratch != local) free(scratch);
-        if (hao_opt.bridge_check) {
-            if (in.count) {   /* what was patched, and from where */
-                type_name n = name_of(type);
-                fprintf(HAO_DIAG,"hao: Swift Optional witness slot=%u metadata=%p patches=%d type=%.*s lr=%#llx\n",slot,type,in.count,
-                        (int)n.length,n.text,(unsigned long long)c->x[30]);
-            } else fprintf(HAO_DIAG,"hao: Swift Optional witness slot=%u metadata=%p patches=%d\n",slot,type,in.count);
-        }
-        c->x[0] = result;
-        t->native_calls++;
-        c->pc = c->x[30];
-        return true;
+        return call_native_witness(t,pc,slot,type,walked);
     }
     return false;
 }

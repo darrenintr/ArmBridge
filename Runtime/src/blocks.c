@@ -248,32 +248,49 @@ static bool mach_read(uint64_t a, uint64_t *w, unsigned n)
 /* RW_SCAN: the argument scan; RW_EXACT: a remembered page is read through Mach whatever the generation */
 enum { RW_SCAN, RW_EXACT };
 
+static inline uint64_t read_generation(const uint64_t *gen)
+{
+    /* before any read: a mapping made after it changes the generation the page is noted with */
+    return gen ? __atomic_load_n(gen, __ATOMIC_ACQUIRE) & ((1ull << 28) - 1) : 0;
+}
+
+/* The caller checked that the thread can use the fault-tolerant load. */
+__attribute__((always_inline)) static inline bool probe_word(uint64_t a, uint64_t *w, uint64_t gen, bool has_gen, int mode)
+{
+    uint64_t *s = unreadable_slot(a), e = __atomic_load_n(s, __ATOMIC_RELAXED);
+    if ((e & UR_PAGE) == (a >> 12) + 1) {
+        if (mode == RW_SCAN && has_gen && (e >> 36) == gen) return false;
+        if (!mach_read(a, w, 1)) { unreadable_note(s, a, gen); return false; }
+        __atomic_compare_exchange_n(s, &e, 0, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);   /* readable now */
+        return true;
+    }
+    if (!hao_probe_addr_ok(a) || ((a & 7) && !hao_probe_addr_ok(a + 7))) {
+        /* Check both ends of an unaligned word. A fault in the main-stack guard would kill the
+         * process. A word in this thread's own live frames there cannot fault. */
+        if (hao_main_stack_live(a, 8)) { memcpy(w, (const void *)(uintptr_t)a, 8); return true; }
+        return mach_read(a, w, 1);
+    }
+    if (!hao_probe_read8(a, w)) { unreadable_note(s, a, gen); return false; }
+    return true;
+}
+
 static bool read_words(const hao_thread *t, uint64_t a, uint64_t *w, unsigned n, int mode)
 {
     if (!hao_probe_safe(t)) return mach_read(a, w, n);
-    /* before any read: a mapping made after it changes the generation the page is noted with */
     const uint64_t *g = hao_vm_gen;
-    uint64_t gen = g ? __atomic_load_n(g, __ATOMIC_ACQUIRE) & ((1ull << 28) - 1) : 0;
-    for (unsigned k = 0; k < n; k++) {
-        uint64_t f = a + 8 * k, *s = unreadable_slot(f), e = __atomic_load_n(s, __ATOMIC_RELAXED);
-        if ((e & UR_PAGE) == (f >> 12) + 1) {
-            if (mode == RW_SCAN && g && (e >> 36) == gen) return false;
-            if (!mach_read(f, &w[k], 1)) { unreadable_note(s, f, gen); return false; }
-            __atomic_compare_exchange_n(s, &e, 0, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);   /* readable now */
-            continue;
-        }
-        if (!hao_probe_addr_ok(f) || ((f & 7) && !hao_probe_addr_ok(f + 7))) {
-            /* Check both ends of the newly admitted unaligned word too. A
-             * fault in the main-stack guard would kill the process. A word
-             * in this thread's own live frames there cannot fault: most such
-             * values are native callers' locals (hao_main_stack_live). */
-            if (hao_main_stack_live(f, 8)) { memcpy(&w[k], (const void *)(uintptr_t)f, 8); continue; }
-            if (!mach_read(f, &w[k], 1)) return false;
-            continue;
-        }
-        if (!hao_probe_read8(f, &w[k])) { unreadable_note(s, f, gen); return false; }
-    }
+    uint64_t gen = read_generation(g);
+    for (unsigned k = 0; k < n; k++)
+        if (!probe_word(a + 8 * k, &w[k], gen, g != NULL, mode)) return false;
     return true;
+}
+
+/* The block scan usually rejects a candidate at its first word. heap_candidate checked alignment. */
+static bool read_block_isa(const hao_thread *t, uint64_t a, uint64_t *isa)
+{
+    __builtin_assume(!(a & 7));
+    if (!hao_probe_safe(t)) return mach_read(a, isa, 1);
+    const uint64_t *g = hao_vm_gen;
+    return probe_word(a, isa, read_generation(g), g != NULL, RW_SCAN);
 }
 
 /* Shared word scans use the same signal guards and unreadable-page cache.
@@ -350,7 +367,7 @@ static bool heap_guest_block(hao_thread *t, uint64_t a)
 {
     if (!heap_candidate(a)) return false;
     uint64_t b[4];
-    if (!read_words(t, a, b, 1, RW_SCAN) || !is_block_isa(b[0]) || !read_words(t, a + 8, b + 1, 3, RW_SCAN)) return false;
+    if (!read_block_isa(t, a, b) || !is_block_isa(b[0]) || !read_words(t, a + 8, b + 1, 3, RW_SCAN)) return false;
     uint64_t guest = hao_thunk_target(b[2]);
     if (!guest) guest = b[2];
     if (!hao_is_guest_function(guest) || !in_guest_image(b[3], 16)) return false;

@@ -55,8 +55,8 @@
  * The argument mask (argmask) says which argument slots may carry guest code
  * (a function pointer, a block, a byref, void *, id): bits 0-7 are x0-x7,
  * bits 8-15 the first 8 stack argument slots. Only a plan with
- * HAO_PLAN_MASKED has an authoritative mask; every other plan gets the full
- * scan, as before typed plans existed.
+ * HAO_PLAN_MASKED has a fixed mask. A bare Swift witness must prove its
+ * argument shape on each call. All other calls get the full scan.
  *
  * Generated thunk pairs (src/thunks.c; the generator is not part of this repository): a TYPED plan
  * with thunk_guest set is called through its pair instead of the register
@@ -111,6 +111,8 @@ enum {
 };
 
 #define HAO_BR_SCAN_ALL 0xffffu       /* argmask: x0-x7 (bits 0-7), stack slots 0-7 (bits 8-15) */
+#define HAO_RAW_UNARY 2               /* raw form for verified unary Swift ARC entries */
+#define HAO_RAW_UNARY_BIT 0x10000u    /* above the low 16 callback mask bits (hao_eh_guard_raw) */
 
 /* plan flags */
 #define HAO_PLAN_MASKED  0x01         /* argmask is authoritative (scan only the slots it names) */
@@ -164,11 +166,26 @@ typedef struct hao_plan {
                                        * (runtime.c hao_native_from_code) */
     uint8_t swiftfn;                  /* 1: bound under a Swift mangled name (a guest function passed to it is a
                                        * Swift function value); kept by every later plan of the address */
+    uint8_t witness_slot;              /* ValueWitness.def slot 0..5, valid only with witness_descriptor */
+    uint8_t witness_kind;              /* nominal struct (0) or enum (1) */
+    uint64_t witness_descriptor;      /* shared-cache type descriptor, never a borrowed metadata pointer */
     uint64_t sel;                     /* HAO_BRS_OBJCIMP: the selector the method was found by */
     uint64_t bsig;                    /* HAO_BRS_BLOCKSIG: the typing block's signature string when it lies in
                                        * the shared cache (never freed), else 0 (hao_bridge_block_recheck) */
     const hao_swiftcall *swiftcall;   /* its call map row: values converted around the call (swiftcall.c) */
 } hao_plan;
+
+struct hao_thread;
+bool hao_bridge_witness_matches(const struct hao_thread *t, const hao_plan *p);
+
+static inline unsigned hao_call_argmask(const hao_plan *p, const struct hao_thread *t)
+{
+    if (!p) return HAO_BR_SCAN_ALL;
+    if (p->flags & HAO_PLAN_MASKED) return p->argmask;
+    if (p->witness_descriptor && p->cls == HAO_BR_UNKNOWN && !p->swiftfn &&
+        p->flags == (HAO_PLAN_DLADDR | HAO_PLAN_PROBE) && hao_bridge_witness_matches(t, p)) return 0;
+    return HAO_BR_SCAN_ALL;
+}
 
 /* The plan table: open addressing keyed by native address, grown by
  * replacement (a new, larger table is published; old ones stay valid for
@@ -210,7 +227,6 @@ static inline bool hao_bridge_plan_settled(const struct hao_plan *p)
 /* Counting is on with hao_bridge_stats or HAO_BRIDGE_CHECK (hao_bridge_init). */
 extern bool hao_bridge_counting;
 
-struct hao_thread;
 void hao_bridge_init(void);           /* once, after hao_opts_init */
 /* Import resolution: guest_name is the import ('_'...), native_name the
  * symbol the x86_64 library exports (a variant may differ), native its
@@ -266,7 +282,6 @@ struct hao_cpu;
 const hao_plan *hao_bridge_objc_recheck(const struct hao_cpu *c, const hao_plan *p, hao_plan *tmp);
 /* A call through a plan typed by a native block's signature (HAO_BRS_BLOCKSIG): the plan to use
  * for the block in x0 (p, or tmp filled from that block's own signature). */
-struct hao_thread;
 const hao_plan *hao_bridge_block_recheck(struct hao_thread *t, const hao_plan *p, hao_plan *tmp);
 /* blocks.c: the signature address of the native block at a whose invoke is inv, read as the argument
  * scan reads (0: no such block, or no signature); whether a lies in the shared cache (never freed) */

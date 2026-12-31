@@ -1147,6 +1147,14 @@ static bool memory_leaf(uint64_t address, const char *symbol)
     return false;
 }
 
+static bool exact_library_entry(uint64_t address, const char *symbol, const char *library)
+{
+    Dl_info info;
+    const void *pc = (const void *)(uintptr_t)address;
+    return dladdr(pc, &info) && pc == info.dli_saddr && info.dli_sname && info.dli_fname &&
+           !strcmp(info.dli_fname, library) && !strcmp(info.dli_sname, symbol + 1);
+}
+
 /* Known native runtime signatures. ARC can operate on a block, so keep
  * preparation of the object itself. Metadata and lock operations accept
  * no direct callback or block arguments. Never apply a mask based on a
@@ -1165,13 +1173,17 @@ static int runtime_callback_mask(uint64_t address, const char *symbol)
         if (!strcmp(symbol, "_$sSS4hash4intoys6HasherVz_tF") ||
             !strcmp(symbol, "_$ss6HasherV5_seedABSi_tcfC") ||
             !strcmp(symbol, "_$ss6HasherV9_finalizeSiyF") ||
+            !strcmp(symbol, "_$ss6HasherV8_combineyySuF") ||
             !strcmp(symbol, "_$ss27_stringCompareWithSmolCheck__9expectingSbs11_StringGutsV_ADs01_G16ComparisonResultOtF"))
             mask = 0;
         else if (!strcmp(symbol, "_$ss018_bridgeAnyObjectToB0yypyXlSgF") ||
                  !strcmp(symbol, "_$ss27_bridgeAnythingToObjectiveCyyXlxlF") ||
                  !strcmp(symbol, "_$ss11AnyHashableVyABxcSHRzlufC"))
             mask = 1;
-        else if (!strcmp(symbol, "_$s11Observation0A9RegistrarV6access_7keyPathyx_s03KeyE0Cyxq_GtAA10ObservableRzr0_lF")) {
+        else if (!strcmp(symbol, "_$sSS10FoundationE36_unconditionallyBridgeFromObjectiveCySSSo8NSStringCSgFZ")) {
+            library = "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation";
+            mask = 1;   /* NSString? */
+        } else if (!strcmp(symbol, "_$s11Observation0A9RegistrarV6access_7keyPathyx_s03KeyE0Cyxq_GtAA10ObservableRzr0_lF")) {
             library = "/usr/lib/swift/libswiftObservation.dylib";
             mask = 3;   /* subject, key path; no closure argument */
         } else return -1;
@@ -1189,6 +1201,8 @@ static int runtime_callback_mask(uint64_t address, const char *symbol)
         library = "/usr/lib/swift/libswiftCore.dylib";
         if (!strcmp(symbol, "_swift_unknownObjectRetain") || !strcmp(symbol, "_swift_unknownObjectRelease") ||
             !strcmp(symbol, "_swift_getObjectType")) mask = 1;
+        else if (!strcmp(symbol, "_swift_getEnumTagSinglePayloadGeneric")) mask = 1 << 3;   /* payload tag reader */
+        else if (!strcmp(symbol, "_swift_storeEnumTagSinglePayloadGeneric")) mask = 1 << 4; /* payload tag writer */
         else if (!strcmp(symbol, "_swift_conformsToProtocol2") ||
                  !strcmp(symbol, "_swift_unknownObjectWeakLoadStrong") ||
                  !strcmp(symbol, "_swift_unknownObjectWeakDestroy") ||
@@ -1202,11 +1216,7 @@ static int runtime_callback_mask(uint64_t address, const char *symbol)
         library = "/usr/lib/system/libsystem_platform.dylib";
         mask = 0;
     } else return -1;
-    Dl_info info;
-    const void *pc = (const void *)(uintptr_t)address;
-    if (!dladdr(pc, &info) || pc != info.dli_saddr || !info.dli_sname || !info.dli_fname ||
-        strcmp(info.dli_fname, library) || strcmp(info.dli_sname, symbol + 1)) return -1;
-    return mask;
+    return exact_library_entry(address, symbol, library) ? mask : -1;
 }
 
 static void make_plan(hao_plan *p, uint64_t native, const char *gname, const hao_if_view *v, const hao_if_rec *r, int tsrc,
@@ -1239,6 +1249,10 @@ static void make_plan(hao_plan *p, uint64_t native, const char *gname, const hao
         p->flags |= HAO_PLAN_MASKED;
         p->argmask = 0;
         p->raw = hao_swift_runtime_raw(gname);
+        if (p->raw && (!strcmp(gname, "_swift_retain") || !strcmp(gname, "_swift_release") ||
+                       !strcmp(gname, "_swift_bridgeObjectRetain") || !strcmp(gname, "_swift_bridgeObjectRelease")) &&
+            exact_library_entry(native, gname, "/usr/lib/swift/libswiftCore.dylib"))
+            p->raw = HAO_RAW_UNARY;
     } else if (r && (r->flags & HAO_IFR_THUNK) && !thunk && !(r->flags & HAO_IFR_SIG)) {
         /* The unit requires this adapter and supplies no abi.c equivalent.
          * Losing the pair does not make the raw calling convention safe. */
@@ -2156,6 +2170,54 @@ const char *hao_not_host_code(uint64_t pc)
     return NULL;
 }
 
+/* A value witness may be private to a framework. Never guess from the
+ * nearest symbol. Require a shared-cache nominal descriptor from the same
+ * image as the actual entry and that type's own table pointing at the
+ * entry in the applicable slot. Metadata for generic types can live off
+ * image, so recheck it on each call.
+ *
+ * The signature, as with a named value witness in hao_swift_fixed_abi,
+ * contains only indirect values and metadata. This is independent of the
+ * frozen-layout checks for Optional conversion in swiftvalue.c. */
+static void note_value_witness(hao_thread *t, hao_plan *p, const void *image)
+{
+    if (!image || !hao_native_static_addr(p->native) || !hao_probe_safe(t)) return;
+    for (unsigned reg = 1; reg <= 2; reg++) {
+        uint64_t m = t->cpu.x[reg], w[3], fn[6], descriptor;
+        if (m < 4096 || (m & 7) || !hao_probe_addr_ok(m - 8) ||
+            !hao_probe_read_words(t, m - 8, w, 3) || (w[1] != 0x200 && w[1] != 0x201) ||
+            !hao_native_static_addr(w[2]) || (w[2] & 3) || !w[0] || (w[0] & 7) ||
+            !hao_probe_addr_ok(w[0]) || !hao_probe_read_words(t, w[0], fn, 6)) continue;
+        /* ValueWitness.def slots 0..5. Only destroy has metadata in x1. */
+        unsigned slot = 0;
+        while (slot < 6 && ((slot == 1) != (reg == 1) || fn[slot] != p->native)) slot++;
+        if (slot == 6 || !hao_probe_read_words(t, w[2], &descriptor, 1) ||
+            (descriptor & 31) != (w[1] == 0x200 ? 17 : 18)) continue;
+        Dl_info info;
+        hao_crit_enter();
+        bool same = dladdr((const void *)(uintptr_t)w[2], &info) && info.dli_fbase == image;
+        hao_crit_leave();
+        if (!same) continue;
+        p->witness_slot = (uint8_t)slot;
+        p->witness_kind = (uint8_t)(w[1] - 0x200);
+        p->witness_descriptor = w[2];
+        return;
+    }
+}
+
+/* The descriptor and entry are in the shared cache. Neither the generic
+ * metadata nor its witness table need be. Never trust their prior addresses. */
+bool hao_bridge_witness_matches(const hao_thread *t, const hao_plan *p)
+{
+    if (!hao_probe_safe(t)) return false;
+    unsigned slot = p->witness_slot;
+    uint64_t m = t->cpu.x[slot == 1 ? 1 : 2], w[3], fn;
+    return m >= 4096 && !(m & 7) && hao_probe_addr_ok(m - 8) &&
+           hao_probe_read_words(t, m - 8, w, 3) && w[1] == 0x200u + p->witness_kind &&
+           w[2] == p->witness_descriptor && w[0] && !(w[0] & 7) && w[0] <= UINT64_MAX - 8 * slot &&
+           hao_probe_read_words(t, w[0] + 8 * slot, &fn, 1) && fn == p->native;
+}
+
 static const hao_plan *bind_bare(hao_thread *t, uint64_t pc)
 {
     const char *bad = hao_not_host_code(pc);
@@ -2221,6 +2283,9 @@ static const hao_plan *bind_bare(hao_thread *t, uint64_t pc)
     }
     if (tmp.cls == HAO_BR_UNKNOWN && !sr && !tmp.redirect && !type_by_objc(&t->cpu, pc, &tmp))
         tmp.flags |= HAO_PLAN_PROBE;
+    if (ok && !exact && pc == at && tmp.flags == (HAO_PLAN_DLADDR | HAO_PLAN_PROBE) &&
+        !tmp.kind && !tmp.swiftcall && !tmp.swift_enum && !o.r && !o.other && !o.conflict)
+        note_value_witness(t, &tmp, di.dli_fbase);
     if (tmp.cls != HAO_BR_UNKNOWN) __atomic_fetch_add(&st_bare_typed, 1, __ATOMIC_RELAXED);
     return publish(&tmp, name);
 }

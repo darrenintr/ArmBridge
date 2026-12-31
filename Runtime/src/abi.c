@@ -58,6 +58,9 @@ typedef struct hsig {
     const char *encoding;
     htype ret;
     int nargs;
+    int native_stack_slots;   /* upper bound of SysV argument slots, with alignment */
+    uint32_t guest_stack_bytes, guest_copy_bytes; /* fixed callback arguments and their indirect copies */
+    uint64_t block_args, ld_args; /* arguments that need extra callback conversions */
     bool simple;
     bool ambiguous;     /* a bitfield layout was assumed, not determined */
     bool unmarshalable; /* too many arguments or too large an aggregate */
@@ -722,8 +725,19 @@ static hsig *parse_sig(const char *enc)
     if (s->ret.size_max > MAXSIZE) s->unmarshalable = true;
     if (s->unmarshalable) HAO_LOG(1, "%s: malformed or too large; not marshalled\n", enc);
     for (int k = 0; k < s->nargs; k++) {
-        s->ambiguous |= s->args[k].amb_arg;
-        if (s->args[k].size_max > MAXSIZE) s->unmarshalable = true;
+        const htype *a = &s->args[k];
+        s->ambiguous |= a->amb_arg;
+        if (a->size_max > MAXSIZE) s->unmarshalable = true;
+        if (a->ld) {
+            s->native_stack_slots += (a->nsize + 7) / 8 + 1;
+            s->ld_args |= 1ull << k;
+        } else if (a->kind == 'D' || a->kind == 'x') s->native_stack_slots += 3;
+        else if (a->kind == 's') s->native_stack_slots += (a->size + 7) / 8 + 1;
+        else s->native_stack_slots++;
+        s->guest_stack_bytes += 16 + (((uint32_t)(a->kind == 'D' ? 8 : a->size) + 7) & ~7u);
+        if (a->kind == 's' && a->size > 16 && !a->hfa)
+            s->guest_copy_bytes += ((uint32_t)a->size_max + 15) & ~15u;
+        if (a->block) s->block_args |= 1ull << k;
     }
     s->simple = !s->va && sig_simple(s);
     s->codeslots = s->unmarshalable ? 0 : arm64_code_slots(s);
@@ -1104,11 +1118,7 @@ bool hao_call_native_parsed(hao_cpu *c, uint64_t fn, const void *sig, const char
     /* x86_64 SysV layout. The stack area is sized from the signature (an upper bound of
      * each argument's slots, alignment included), so an ordinary call's frame stays small
      * and a large by-value record (MRMediaRemoteRequestVideoThumbnails' 2064 bytes) fits. */
-    int nstack = 0;
-    for (int k = 0; k < s->nargs; k++) {
-        const htype *a = &s->args[k];
-        nstack += a->ld ? (a->nsize + 7) / 8 + 1 : a->kind == 'D' || a->kind == 'x' ? 3 : a->kind == 's' ? (a->size + 7) / 8 + 1 : 1;
-    }
+    int nstack = s->native_stack_slots;
     if (nstack > NSTACK) sig_refused(c, fn, enc, "too many stack arguments");
     uint64_t gpr[6] = {0}, stack[nstack ? nstack : 1], out[6] = {0};
     uint8_t xmm[8][16];
@@ -1225,14 +1235,8 @@ static void run_guest_with_args(uint64_t guest, hsig *s, const uint8_t *const *a
     /* Guest stack, below a 512-byte gap under the suspended guest frame:
      * stack arguments at sp, then the caller-made copies of aggregates
      * passed by reference, each as large as any layout of its type. */
-    uint64_t nstack = 0, ncopy = 0;
-    for (int k = 0; k < s->nargs; k++) {
-        const htype *a = &s->args[k];
-        nstack += 16 + (((uint64_t)(a->kind == 'D' ? 8 : a->size) + 7) & ~7ull);
-        if (a->kind == 's' && a->size > 16 && !a->hfa) ncopy += ((uint64_t)a->size_max + 15) & ~15ull;
-    }
-    nstack += 8 * (uint64_t)nva + 8;
-    uint64_t sp = (saved.x[31] - 512 - nstack - ncopy) & ~15ull;
+    uint64_t nstack = s->guest_stack_bytes + 8 * (uint64_t)nva + 8;
+    uint64_t sp = (saved.x[31] - 512 - nstack - s->guest_copy_bytes) & ~15ull;
     uint8_t *stack = (uint8_t *)(uintptr_t)sp;
     uint8_t *copy = stack + ((nstack + 15) & ~15ull);
     aapcs_state st = {0, 0, 0};
@@ -1455,14 +1459,17 @@ void hao_callback_with_sig(hao_cb_frame *f, void *sigp)
     int nva = s->va ? sysv_variadic(s, f, vals, at, va, VA_SLOTS) : 0;
     /* native blocks handed to the guest: learn their result types, so that
      * guest calls to them get narrow results extended (hao_run) */
-    for (int k = 0; k < s->nargs; k++)
-        if (s->args[k].block) { uint64_t b; memcpy(&b, vals[k], 8); if (b) hao_note_native_block(b); }
+    for (uint64_t m = s->block_args; m; m &= m - 1) {
+        uint64_t b;
+        memcpy(&b, vals[__builtin_ctzll(m)], 8);
+        if (b) hao_note_native_block(b);
+    }
     /* long double aggregates: the guest gets its own layout (args), and returns into one (an x8 result) */
     uint8_t ldbuf[LDBUF] __attribute__((aligned(16)));
     int ldo = 0;
-    for (int k = 0; k < s->nargs; k++) {
+    for (uint64_t m = s->ld_args; m; m &= m - 1) {
+        int k = __builtin_ctzll(m);
         const htype *a = &s->args[k];
-        if (!a->ld) continue;
         if (ldo + a->size_max > LDBUF) { HAO_LOG(0, "long double aggregates too large for a callback\n"); abort(); }
         memset(ldbuf + ldo, 0, (size_t)a->size_max);
         ld_to_guest(a, vals[k], ldbuf + ldo);
