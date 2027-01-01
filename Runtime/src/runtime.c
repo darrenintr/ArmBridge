@@ -59,6 +59,20 @@ static void *runtime_dlopen(const char *path, int flags)
 {
     return native_open ? native_open(path, flags) : dlopen(path, flags);
 }
+/* Catalyst's dyld overlays iOSSupport for iOS install names. The cache
+ * membership API, unlike dlopen, only recognizes the physical cache name.
+ * Do not admit filesystem dependencies through this translation. */
+extern uint32_t dyld_get_active_platform(void);
+static bool native_cache_path(const char *path)
+{
+    if (_dyld_shared_cache_contains_path(path)) return true;
+    if (dyld_get_active_platform() != PLATFORM_MACCATALYST ||
+        (strncmp(path, "/System/Library/", 16) && strncmp(path, "/usr/lib/", 9)) ||
+        strstr(path, "/../") || strstr(path, "/./")) return false;
+    char overlay[PATH_MAX];
+    int size = snprintf(overlay, sizeof overlay, "/System/iOSSupport%s", path);
+    return size > 0 && size < (int)sizeof overlay && _dyld_shared_cache_contains_path(overlay);
+}
 int hao_verbose;
 int hao_use_jit = 1;
 
@@ -5134,7 +5148,7 @@ static bool try_candidate(const char *cand, bool os, void *c)
         pthread_once(&observer_once, observe_native_mappings);
         pthread_setspecific(mapped_dependency_key, &scope);
     }
-    void *h = (!hao_app_domain_root[0] || _dyld_shared_cache_contains_path(cand)) ?
+    void *h = (!hao_app_domain_root[0] || native_cache_path(cand)) ?
               runtime_dlopen(cand, RTLD_LAZY | RTLD_GLOBAL) : NULL;
     pthread_setspecific(mapped_dependency_key, prior);
     if (scope.prepared_owner) scope.owner->native_ctor_pending = false;
@@ -5264,6 +5278,13 @@ static void *open_library(hao_image *img, const char *name, bool cxx, hao_image 
     }
     const char *refused;
     for_each_candidate(img, name, try_candidate, &x, &refused);
+    /* The IPA front end provides just AppDistributor for local builds.
+     * Never search disk for an unavailable iOS system framework. */
+    if (!x.handle && !x.guest && !refused && !x.refused_companion &&
+        !strcmp(name, "/System/Library/Frameworks/MarketplaceKit.framework/MarketplaceKit") &&
+        dyld_get_active_platform() == PLATFORM_MACCATALYST &&
+        dlsym(RTLD_MAIN_ONLY, "$s14MarketplaceKit14AppDistributorOMa"))
+        return RTLD_MAIN_ONLY;
     if (refused && !x.handle && !x.guest) {
         if (tried && tn) {   /* as dyld's "tried:" list says it */
             size_t l = strlen(tried);
@@ -5901,7 +5922,7 @@ static void *native_bundle_open2(const char *path, int flags, const void *ra, ch
         unlock_loads();
         return h;
     }
-    if (hao_app_domain_root[0] && path && !_dyld_shared_cache_contains_path(path)) {
+    if (hao_app_domain_root[0] && path && !native_cache_path(path)) {
         char candidate[PATH_MAX];
         if (!strchr(path, '/')) {
             /* An existing relative file, then the guest caller's runpaths,

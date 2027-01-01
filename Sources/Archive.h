@@ -4,10 +4,15 @@
 static int withZIP(NSURL *archive, NSURL *tools, int (^visit)(NSURL *, BOOL), NSError **error) {
     struct stat before, after;
     if (lstat(archive.fileSystemRepresentation, &before) || !S_ISREG(before.st_mode)) {
-        *error = problem(@"請選擇普通 ZIP 檔案。");
+        *error = problem(@"請選擇普通 ZIP 或 IPA 檔案。");
         return EX_DATAERR;
     }
     BOOL quarantined = hasQuarantine(archive);
+    if ([archive.pathExtension.lowercaseString isEqual:@"ipa"] &&
+        (before.st_uid != getuid() || (before.st_mode & 0022) || quarantined)) {
+        *error = problem(@"請使用本人擁有、其他用戶不可寫入且沒有下載隔離的本機開發版 IPA。");
+        return EX_DATAERR;
+    }
     NSURL *work = [NSURL fileURLWithPath:[NSTemporaryDirectory()
         stringByAppendingPathComponent:NSUUID.UUID.UUIDString] isDirectory:YES];
     NSFileManager *fm = NSFileManager.defaultManager;

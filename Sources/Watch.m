@@ -18,7 +18,7 @@ static BOOL pathIsWithin(NSString *path, NSString *directory) {
 }
 
 static BOOL diskImageName(NSString *name) {
-    return [@[@"dmg", @"zip"] containsObject:name.pathExtension.lowercaseString];
+    return [@[@"dmg", @"zip", @"ipa"] containsObject:name.pathExtension.lowercaseString];
 }
 
 static BOOL candidateName(NSString *name, BOOL inbox) {

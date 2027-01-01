@@ -22,11 +22,22 @@ clang "${flags[@]}" -framework CoreServices Sources/Watch.m -o build/bin/armbrid
 clang "${flags[@]}" -framework AppKit Sources/Host.m -o build/bin/ArmBridgeHost
 clang "${flags[@]}" Sources/CLI.m -o build/bin/armbridge-run
 clang "${flags[@]}" Sources/XPCMain.m -o build/bin/ArmBridgeXPC
+# LaunchServices must launch a Catalyst executable directly to create the
+# UIKit scene. Link the same Intel HAO runtime used by Mac guests.
+sdk=$(xcrun --sdk macosx --show-sdk-path)
+catalyst=x86_64-apple-ios18.0-macabi
+xcrun swiftc -target "$catalyst" -sdk "$sdk" -parse-as-library -O -enable-library-evolution \
+  -module-name MarketplaceKit -emit-object Sources/AppDistributor.swift -o build/AppDistributor.o
+clang -target "$catalyst" -isysroot "$sdk" -O2 -fobjc-arc -Wall -Wextra -Wno-unused-function \
+  -F"$sdk/System/iOSSupport/System/Library/Frameworks" -L"$sdk/System/iOSSupport/usr/lib" \
+  -L"$sdk/usr/lib/swift" -framework Foundation -framework Security -framework UIKit \
+  Sources/IPAHost.m build/AppDistributor.o -Lbuild/bin -lhao -lhao_identity \
+  -Wl,-rpath,@executable_path/../Helpers -Wl,-export_dynamic -o build/bin/ArmBridgeIPA
 cp Tools/unpack.py build/bin/unpack.py
-for name in armbridge armbridge-watch armbridge-run ArmBridgeHost ArmBridgeXPC; do
+for name in armbridge armbridge-watch armbridge-run ArmBridgeHost ArmBridgeIPA ArmBridgeXPC; do
   codesign --force --sign - --timestamp=none "build/bin/$name"
 done
-for binary in build/bin/{armbridge,armbridge-watch,armbridge-run,ArmBridgeHost,ArmBridgeXPC,hao,*.dylib}; do
+for binary in build/bin/{armbridge,armbridge-watch,armbridge-run,ArmBridgeHost,ArmBridgeIPA,ArmBridgeXPC,hao,*.dylib}; do
   codesign --verify --strict "$binary"
 done
 service=build/ArmBridge.service

@@ -145,5 +145,9 @@ sleep 4
 printf 'updated\n' >> "$dmg"
 wait_for_calls 6
 [[ $(tail -n 1 "$ARM_BRIDGE_WATCH_TEST_LOG") == "$dmg" ]] || fail 'a changed inbox image should be detected'
+printf 'outside\n' > "$scratch/Apps Two/Outside.ipa"
+printf 'ready\n' > "$inbox/Local iPad.IPA"
+wait_for_calls 7
+[[ $(tail -n 1 "$ARM_BRIDGE_WATCH_TEST_LOG") == "$inbox/Local iPad.IPA" ]] || fail 'inbox IPA was not detected'
 diff -r "$fixture" "$copy"
-echo 'PASS: baseline, settled copies, rename, retry, updates, and direct inbox-only disk image detection'
+echo 'PASS: baseline, settled copies, rename, retry, updates, and inbox-only image and IPA detection'

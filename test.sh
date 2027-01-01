@@ -13,6 +13,7 @@ Tests/Inspect.sh
 Tests/Integration.sh
 Tests/Brew.sh
 Tests/ZIP.sh
+/usr/bin/python3 -I Tests/IPA.py
 Tests/Route.sh
 Tests/DockIcon.sh
 clang -IRuntime/src -arch x86_64 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -framework AppKit \

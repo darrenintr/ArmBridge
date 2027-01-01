@@ -55,7 +55,7 @@ wrapper_directory="$applications/ArmBridge"
 inbox="$wrapper_directory/Install"
 inbox_paths=("$applications" "$wrapper_directory" "$inbox")
 
-executables=(armbridge armbridge-watch armbridge-run ArmBridgeHost ArmBridgeXPC hao)
+executables=(armbridge armbridge-watch armbridge-run ArmBridgeHost ArmBridgeIPA ArmBridgeXPC hao)
 libraries=(libhao.dylib libhao_identity.dylib libhao_swift_compat.dylib)
 notices=(HAO-LICENSE.txt HAO-NOTICE.md)
 payload=(unpack.py "${executables[@]}" "${libraries[@]}" "${notices[@]}")

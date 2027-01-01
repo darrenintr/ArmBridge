@@ -985,6 +985,22 @@ static bool noninteractive_keychain(void)
 /* Capability, not authority: an older runtime's argument parser cannot
  * consume the identity library's early routed-argument snapshot. */
 const int hao_cli_routed_start_version = 1;
+static int run_cli_image(int argc, char **argv, char **envp, const char *path, const char *cli_flags);
+
+/* LaunchServices supplies Catalyst's scene connection at launch. No exec,
+ * argument routing or environment-selected guest is valid for this host. */
+int hao_ipa_main(int argc, char **argv, bool no_keychain_ui)
+{
+    hao_phase_mark();
+    if (argc < 1 || !argv[0] || argv[0][0] != '/' || strlen(argv[0]) >= PATH_MAX) return 126;
+    if (plain_tags() != 1)
+        return refuse(argv[0], "launch the installed IPA with Finder or armbridge open");
+    unsetenv("HAO_FLAGS");
+    unsetenv("HAO_ROUTED_PATH");
+    unsetenv("HAO_ROUTED_ARGV0");
+    return run_cli_image(argc, argv, *_NSGetEnviron(), argv[0], no_keychain_ui ? "ak" : "a");
+}
+
 int hao_cli_main(int argc, char **argv, char **envp)
 {
     hao_phase_mark();
@@ -1066,11 +1082,15 @@ int hao_cli_main(int argc, char **argv, char **envp)
         perror("hao: re-exec");
         return 126;
     }
+    return run_cli_image(argc, argv, envp, path, routed ? NULL : getenv("HAO_EXEC_FLAGS"));
+}
+
+static int run_cli_image(int argc, char **argv, char **envp, const char *path, const char *cli_flags)
+{
     char guest_path[1100];
     snprintf(guest_path, sizeof guest_path, "%s", path);
     /* The extra handoff letter requests representation only. Eligibility
      * is checked below on the snapshot, regardless of the caller of stage 2. */
-    const char *cli_flags = routed ? NULL : getenv("HAO_EXEC_FLAGS");
     bool no_keychain_ui = cli_flags && strchr(cli_flags, 'k');
     bool check_only = cli_flags && strchr(cli_flags, 'p');
     bool warm_aot = cli_flags && strchr(cli_flags, 'w');

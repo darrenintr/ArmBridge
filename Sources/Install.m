@@ -36,6 +36,7 @@ static BOOL isDir(NSURL *url) {
 
 static NSString *identifier(NSDictionary *guest) {
     NSString *raw = [NSString stringWithFormat:@"%@/%@", guest[@"Team"], guest[@"ID"]];
+    if ([guest[@"Platform"] isEqual:@"iOS"]) raw = [@"iOS/" stringByAppendingString:raw];
     NSData *bytes = [raw dataUsingEncoding:NSUTF8StringEncoding];
     unsigned char digest[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256(bytes.bytes, (CC_LONG)bytes.length, digest);
@@ -62,6 +63,42 @@ static NSError *signAndCheck(NSURL *bundle) {
     NSError *error = process(@"/usr/bin/codesign", @[@"--force", @"--sign", @"-", @"--timestamp=none", bundle.path], YES);
     if (!error) error = process(@"/usr/bin/codesign", @[@"--verify", @"--deep", @"--strict", bundle.path], NO);
     return error;
+}
+
+static NSError *prepareIPA(NSURL *payload, NSURL *resources, NSDictionary *info, NSMutableDictionary *outer) {
+    // UIKit and SwiftUI resolve assets through the LaunchServices bundle,
+    // while the signed guest remains independently verifiable by HAO.
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSError *error = nil;
+    NSArray *items = [fm contentsOfDirectoryAtURL:child(payload, @"Contents/Resources")
+                      includingPropertiesForKeys:nil options:0 error:&error];
+    if (!items) return error;
+    for (NSURL *item in items) {
+        if (![fm copyItemAtURL:item toURL:child(resources, item.lastPathComponent) error:&error]) return error;
+    }
+    // Never import arbitrary launch settings, URL handlers or entitlements.
+    for (NSString *key in @[@"UIApplicationSceneManifest", @"UIMainStoryboardFile", @"UIMainStoryboardFile~ipad",
+                             @"UILaunchStoryboardName", @"UILaunchScreen", @"UIAppFonts", @"UIUserInterfaceStyle",
+                             @"UISupportedInterfaceOrientations", @"UISupportedInterfaceOrientations~ipad",
+                             @"BGTaskSchedulerPermittedIdentifiers", @"CFBundleDevelopmentRegion", @"CFBundleLocalizations"]) {
+        if (info[key]) outer[key] = info[key];
+    }
+    outer[@"UIDeviceFamily"] = @[@2];
+    for (NSString *key in @[@"CFBundleIcons~ipad", @"CFBundleIcons"]) {
+        NSDictionary *icons = info[key];
+        if (![icons isKindOfClass:NSDictionary.class]) continue;
+        NSDictionary *primary = icons[@"CFBundlePrimaryIcon"];
+        if (![primary isKindOfClass:NSDictionary.class]) continue;
+        NSString *name = primary[@"CFBundleIconName"];
+        if (safeExecutableName(name)) {
+            outer[@"CFBundleIconName"] = name;
+            break;
+        }
+    }
+    outer[@"CFBundleSupportedPlatforms"] = @[@"MacOSX"];
+    outer[@"DTPlatformName"] = @"macosx";
+    outer[@"LSEnvironment"] = @{@"OBJC_DISABLE_TAG_OBFUSCATION":@"YES"};
+    return nil;
 }
 
 static NSError *prepareServices(NSURL *payload, NSURL *tools, NSMutableDictionary *receipt) {
@@ -182,8 +219,8 @@ static NSError *assemble(NSURL *wrapper, Target *source, NSURL *tools, NSDiction
     // The executable and nested helpers retain their original signatures.
     NSURL *payload = child(payloadFolder, receipt[@"Payload"]);
     if (![fm copyItemAtURL:source.url toURL:payload error:&error]) return error;
-    Target *installed = [[Target alloc] initWithURL:payload];
-    if (![source matchesFilesOf:[[Target alloc] initWithURL:source.url]]) return problem(@"安裝期間來源已變更。");
+    Target *installed = [[Target alloc] initWithURL:payload ios:source.ios];
+    if (![source matchesFilesOf:[[Target alloc] initWithURL:source.url ios:source.ios]]) return problem(@"安裝期間來源已變更。");
     NSDictionary *guest = receipt[@"Guest"];
     NSDictionary *after = admit(installed, [guest[@"Downloaded"] boolValue], &error);
     if (!after || ![guest isEqual:after]) return error ?: problem(@"複製前後的程式簽章不一致。");
@@ -192,11 +229,12 @@ static NSError *assemble(NSURL *wrapper, Target *source, NSURL *tools, NSDiction
                               @"ArmBridgeHost", @"HAO-LICENSE.txt", @"HAO-NOTICE.md" ]) {
         NSString *dir = [file isEqual:@"ArmBridgeHost"] ? @"MacOS" :
                         [file hasPrefix:@"HAO-"] ? @"Resources" : @"Helpers";
-        if (![fm copyItemAtURL:child(tools, file) toURL:child(child(contents, dir), file) error:&error]) return error;
+        NSString *tool = source.ios && [file isEqual:@"ArmBridgeHost"] ? @"ArmBridgeIPA" : file;
+        if (![fm copyItemAtURL:child(tools, tool) toURL:child(child(contents, dir), file) error:&error]) return error;
     }
     NSMutableDictionary *generated = [receipt mutableCopy];
-    if ((error = prepareServices(payload, tools, generated))) return error;
-    if ((error = prepareHelpers(wrapper, payload, tools, receipt))) return error;
+    if (!source.ios && (error = prepareServices(payload, tools, generated))) return error;
+    if (!source.ios && (error = prepareHelpers(wrapper, payload, tools, receipt))) return error;
     NSDictionary *pl = [NSDictionary dictionaryWithContentsOfURL:child(payload, @"Contents/Info.plist") error:&error];
     if (!pl) return error;
     NSMutableDictionary *outer = [@{
@@ -207,9 +245,11 @@ static NSError *assemble(NSURL *wrapper, Target *source, NSURL *tools, NSDiction
         @"CFBundlePackageType":@"APPL", @"LSMinimumSystemVersion":@"26.0",
         @"NSHighResolutionCapable":@YES, @"ArmBridge":generated
     } mutableCopy];
-    if (copyIcon(payload, pl, resources, &error)) outer[@"CFBundleIconFile"] = @"Icon.icns";
+    if (source.ios) {
+        if ((error = prepareIPA(payload, resources, pl, outer))) return error;
+    } else if (copyIcon(payload, pl, resources, &error)) outer[@"CFBundleIconFile"] = @"Icon.icns";
     if (error) return error;
-    if ([pl[@"LSUIElement"] isKindOfClass:NSNumber.class]) outer[@"LSUIElement"] = pl[@"LSUIElement"];
+    if (!source.ios && [pl[@"LSUIElement"] isKindOfClass:NSNumber.class]) outer[@"LSUIElement"] = pl[@"LSUIElement"];
     for (NSString *key in pl) {
         if ([key hasPrefix:@"NS"] && [key hasSuffix:@"UsageDescription"] &&
             [pl[key] isKindOfClass:NSString.class] && [guest[@"Team"] length]) outer[key] = pl[key];
@@ -298,10 +338,11 @@ static int install(Target *t, NSURL *dest, BOOL downloaded, BOOL automatic, NSNu
     if (!guest) return fail(error.localizedDescription, EX_DATAERR);
     NSURL *tools = toolFolder();
     NSMutableDictionary *receipt = [engineIDs(tools) mutableCopy];
-    NSString *host = codeID(child(tools, @"ArmBridgeHost"));
+    NSString *host = codeID(child(tools, t.ios ? @"ArmBridgeIPA" : @"ArmBridgeHost"));
     if (!receipt || !host) return fail(@"安裝工具缺少已簽署的轉譯元件。", EX_CONFIG);
     [receipt addEntriesFromDictionary:@{@"Version":@1, @"Guest":guest, @"Payload":t.url.lastPathComponent,
                                        @"Host":host, @"Layout":@3}];
+    if (t.ios) receipt[@"iOS"] = @YES;
     if (keychainPolicy.boolValue) receipt[@"NoKeychainUI"] = @YES;
     dest = dest.URLByStandardizingPath;
     if (![standardURL(dest).path isEqual:dest.path] || [dest.pathComponents containsObject:@"Contents"] ||
@@ -415,7 +456,7 @@ int main(int argc, char **argv) {
         }
         BOOL launch = argc >= 3 && [args[1] isEqual:@"open"];
         if (argc < 3 || !(launch || [args[1] isEqual:@"inspect"] || [args[1] isEqual:@"install"])) {
-            fprintf(stderr, "armbridge fix-dock APP [--dry-run]\narmbridge integrate|restore APP\narmbridge open APP|DMG|ZIP [--destination DIR]\narmbridge inspect APP|DMG|ZIP\narmbridge install APP|DMG|ZIP [--destination DIR] [--automatic] [--downloaded] [--expect-app NAME.app] [--no-keychain-ui|--default-keychain-ui]\n");
+            fprintf(stderr, "armbridge fix-dock APP [--dry-run]\narmbridge integrate|restore APP\narmbridge open APP|DMG|ZIP|IPA [--destination DIR]\narmbridge inspect APP|DMG|ZIP|IPA\narmbridge install APP|DMG|ZIP|IPA [--destination DIR] [--automatic] [--downloaded] [--expect-app NAME.app] [--no-keychain-ui|--default-keychain-ui]\n");
             return EX_USAGE;
         }
         BOOL inspect = [args[1] isEqual:@"inspect"], automatic = NO;
@@ -439,11 +480,23 @@ int main(int argc, char **argv) {
         if (automatic && launch) return fail(@"背景安裝不會啟動程式。", EX_USAGE);
         if (automatic && keychainPolicy) return fail(@"自動安裝不能更改鑰匙圈互動設定。", EX_USAGE);
         NSURL *source = [NSURL fileURLWithPath:args[2].stringByExpandingTildeInPath];
+        BOOL ipa = [source.pathExtension.lowercaseString isEqual:@"ipa"];
         NSURL *dest = [NSURL fileURLWithPath:path.stringByExpandingTildeInPath isDirectory:YES];
         int (^visit)(NSURL *, BOOL) = ^int(NSURL *app, BOOL quarantine) {
             if (expectedApp && ![app.lastPathComponent isEqual:expectedApp])
                 return fail(@"安裝包內的程式名稱和套件說明不符。", EX_DATAERR);
-            Target *t = [[Target alloc] initWithURL:app];
+            Target *t = [[Target alloc] initWithURL:app ios:ipa];
+            if (ipa && t.valid) {
+                if (t.signedImage || downloaded || quarantine || hasQuarantine(app) || hasQuarantine(t.binary))
+                    return fail(@"只接受本機自行建置、未簽署且沒有下載隔離的開發版 IPA。", EX_DATAERR);
+                if (!inspect) {
+                    // Never replace a publisher signature. Only seal the new
+                    // private staging bundle; the input archive is read-only.
+                    NSError *issue = process(@"/usr/bin/codesign", @[@"--sign", @"-", @"--timestamp=none", app.path], NO);
+                    if (issue) return fail(issue.localizedDescription, EX_DATAERR);
+                    t = [[Target alloc] initWithURL:app ios:YES];
+                }
+            }
             if (inspect) { report(t.summary); return t.valid ? 0 : EX_DATAERR; }
             if (!t.valid) return fail(t.message, automatic ? EX_TEMPFAIL : EX_DATAERR);
             if (expectedApp && t.native)
@@ -456,7 +509,7 @@ int main(int argc, char **argv) {
             if (process(@"/usr/bin/open", @[target.path], NO)) return fail(@"無法啟動應用程式。", EX_UNAVAILABLE);
             return 0;
         };
-        if ([source.pathExtension.lowercaseString isEqual:@"zip"]) {
+        if (ipa || [source.pathExtension.lowercaseString isEqual:@"zip"]) {
             NSError *error = nil;
             int result = withZIP(source, toolFolder(), visit, &error);
             return error ? fail(error.localizedDescription, EX_DATAERR) : result;

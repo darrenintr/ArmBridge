@@ -65,6 +65,7 @@ static NSURL *standardURL(NSURL *url) {
 typedef struct {
     BOOL found;
     BOOL encrypted;
+    BOOL signedImage;
     uint32_t minimumOS;
     uint32_t platform;
     uint32_t subtype;
@@ -154,11 +155,16 @@ static BOOL inspectSlice(int fd, uint64_t offset, uint64_t size, const FatSlice 
                 struct version_min_command version;
                 if (sawVersion || command.cmdsize != sizeof(version)) return NO;
                 memcpy(&version, cursor, sizeof(version));
-                info.platform = command.cmd == LC_VERSION_MIN_MACOSX ? PLATFORM_MACOS : PLATFORM_IOS;
+                info.platform = command.cmd == LC_VERSION_MIN_MACOSX ? PLATFORM_MACOS :
+                                command.cmd == LC_VERSION_MIN_IPHONEOS ? PLATFORM_IOS :
+                                command.cmd == LC_VERSION_MIN_TVOS ? PLATFORM_TVOS : PLATFORM_WATCHOS;
                 info.minimumOS = version.version;
                 sawVersion = YES;
                 break;
             }
+            case LC_CODE_SIGNATURE:
+                info.signedImage = YES;
+                break;
             case LC_ENCRYPTION_INFO_64: {
                 struct encryption_info_command_64 encryption;
                 if (sawEncryption || command.cmdsize != sizeof(encryption)) return NO;
@@ -294,8 +300,9 @@ static BOOL sameFile(struct stat a, struct stat b) {
 @interface Target : NSObject
 @property (strong, readonly) NSURL *url, *binary;
 @property (copy, readonly) NSString *name, *arch, *message, *bundleID, *minimum;
-@property (readonly) BOOL native, valid;
+@property (readonly) BOOL native, valid, ios, signedImage;
 - (instancetype)initWithURL:(NSURL *)url;
+- (instancetype)initWithURL:(NSURL *)url ios:(BOOL)ios;
 - (NSDictionary *)summary;
 @end
 
@@ -309,8 +316,13 @@ static BOOL sameFile(struct stat a, struct stat b) {
 @implementation Target
 
 - (instancetype)initWithURL:(NSURL *)url {
+    return [self initWithURL:url ios:NO];
+}
+
+- (instancetype)initWithURL:(NSURL *)url ios:(BOOL)ios {
     self = [super init];
     if (self) {
+        _ios = ios;
         _url = url.isFileURL ? standardURL(url) : url;
         _name = _url.lastPathComponent.stringByDeletingPathExtension ?: @"App";
         _arch = @"";
@@ -385,6 +397,9 @@ static BOOL sameFile(struct stat a, struct stat b) {
         faccessat(macOS, binaryName, X_OK, AT_SYMLINK_NOFOLLOW | AT_EACCESS) == 0;
     close(macOS);
     InfoPair pair = {0};
+    struct mach_header_64 header;
+    BOOL thinDevice = !_ios || (executableFile && readAt(binary, 0, &header, sizeof header) &&
+                                header.magic == MH_MAGIC_64 && header.cputype == CPU_TYPE_ARM64);
     BOOL validMach = executableFile && _binaryStatus.st_size >= 0 &&
         readMach(binary, (uint64_t)_binaryStatus.st_size, &pair);
     close(binary);
@@ -401,6 +416,19 @@ static BOOL sameFile(struct stat a, struct stat b) {
         _arch = (pair.arm.subtype & ~CPU_SUBTYPE_MASK) == CPU_SUBTYPE_ARM64E ? @"arm64e" : @"arm64";
     }
     MachInfo chosen = _native ? pair.intel : pair.arm;
+    _signedImage = chosen.signedImage;
+    if (_ios) {
+        if (!thinDevice || !chosen.found || chosen.platform != PLATFORM_IOS || _native)
+            return @"IPA 必須包含單一 ARM64 iPhoneOS 真機執行檔。";
+        if (chosen.encrypted) return @"不支援加密的 IPA。請使用本機未簽署的開發版本。";
+        if (!_bundleID.length || !safeExecutableName(_bundleID) || ![plist[@"CFBundlePackageType"] isEqual:@"APPL"] ||
+            ![plist[@"CFBundleSupportedPlatforms"] isEqual:@[@"iPhoneOS"]])
+            return @"無效的 iOS 應用程式資料。";
+        uint32_t minimum = MAX(chosen.minimumOS, versionNumber(plist[@"MinimumOSVersion"]));
+        _minimum = labelForVersion(minimum);
+        if (minimum > systemVersion()) return @"此 IPA 要求較新的 iOS 執行環境。";
+        return nil;
+    }
     if (!chosen.found || !macPlatform(chosen.platform)) {
         return @"只支援 macOS 應用程式，包括 Mac Catalyst。";
     }
@@ -424,7 +452,7 @@ static BOOL sameFile(struct stat a, struct stat b) {
 }
 
 - (BOOL)matchesFilesOf:(Target *)target {
-    return target.valid && _native == target.native &&
+    return target.valid && _native == target.native && _ios == target.ios &&
            [_url.path isEqualToString:target.url.path] && [_binary.path isEqualToString:target.binary.path] &&
            sameFile(_infoStatus, target->_infoStatus) && sameFile(_binaryStatus, target->_binaryStatus);
 }
@@ -435,7 +463,7 @@ static BOOL sameFile(struct stat a, struct stat b) {
         @"bundleID": _bundleID,
         @"architecture": _arch,
         @"minimumOS": _minimum,
-        @"route": !_valid ? @"unsupported" : _native ? @"native" : @"hao",
+        @"route": !_valid ? @"unsupported" : _native ? @"native" : _ios ? @"hao-ios" : @"hao",
         @"reason": _message,
     };
 }
@@ -463,7 +491,7 @@ static BOOL hasQuarantine(NSURL *url) {
 
 static NSError *checkForRunPolicy(Target *target, BOOL forceAssessment, BOOL *assessed) {
     if (!target.valid) return problem(target.message ?: @"找不到要開啟的應用程式。");
-    Target *current = [[Target alloc] initWithURL:target.url];
+    Target *current = [[Target alloc] initWithURL:target.url ios:target.ios];
     if (![target matchesFilesOf:current]) return problem(@"應用程式在檢查後已變更，請重新選擇。");
     if (target.native) return nil; // LaunchServices assesses native launches.
 
@@ -479,6 +507,12 @@ static NSError *checkForRunPolicy(Target *target, BOOL forceAssessment, BOOL *as
         return problem(@"目前在 Apple Silicon 主機上，請直接使用 Finder 開啟 ARM 應用程式。");
     }
 
+#if TARGET_OS_MACCATALYST
+    // A local IPA host never launches assessment tools or accepts downloads.
+    (void)assessed;
+    if (!target.ios || forceAssessment || hasQuarantine(target.url) || hasQuarantine(target.binary))
+        return problem(@"只可啟動本機 IPA 開發副本。");
+#else
     // Both operations may walk the same large bundle. Keep all validation,
     // overlap the independent tasks, and reap spctl even if signing fails.
     // Limit concurrent reads to small executables. For large images the two
@@ -499,6 +533,7 @@ static NSError *checkForRunPolicy(Target *target, BOOL forceAssessment, BOOL *as
             return problem([NSString stringWithFormat:@"無法執行 macOS 安全性評估。%@", error.localizedDescription ?: @""]);
         }
     }
+#endif
     SecStaticCodeRef code = NULL;
     OSStatus status = SecStaticCodeCreateWithPath((__bridge CFURLRef)target.url, kSecCSDefaultFlags, &code);
     if (status == errSecSuccess) {
@@ -506,13 +541,16 @@ static NSError *checkForRunPolicy(Target *target, BOOL forceAssessment, BOOL *as
         status = SecStaticCodeCheckValidity(code, flags, NULL);
     }
     if (code) CFRelease(code);
+#if !TARGET_OS_MACCATALYST
     if (assessment && overlap) [assessment waitUntilExit];
+#endif
     if (status != errSecSuccess) {
         NSString *message = CFBridgingRelease(SecCopyErrorMessageString(status, NULL));
         return problem([NSString stringWithFormat:@"應用程式的簽署驗證失敗（%d）。請使用原裝已簽署的版本。%@",
                                                   (int)status, message ? [@" " stringByAppendingString:message] : @""]);
     }
 
+#if !TARGET_OS_MACCATALYST
     if (assessment) {
         if (!overlap) {
             NSError *error = nil;
@@ -523,8 +561,9 @@ static NSError *checkForRunPolicy(Target *target, BOOL forceAssessment, BOOL *as
             return problem(@"macOS 未核准此應用程式。請檢查開發者簽章及公證。");
         if (assessed) *assessed = YES;
     }
+#endif
 
-    current = [[Target alloc] initWithURL:target.url];
+    current = [[Target alloc] initWithURL:target.url ios:target.ios];
     if (![target matchesFilesOf:current]) return problem(@"應用程式在驗證期間已變更，請重新選擇。");
     return nil;
 }

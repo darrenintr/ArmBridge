@@ -16,8 +16,8 @@
     NSArray *urls = [board readObjectsForClasses:@[NSURL.class]
                                        options:@{NSPasteboardURLReadingFileURLsOnlyKey:@YES}];
     NSURL *source = urls.firstObject;
-    if (urls.count != 1 || ![@[@"app", @"dmg", @"zip"] containsObject:source.pathExtension.lowercaseString]) {
-        if (error) *error = @"請在 Finder 選擇一個 macOS App、DMG 或 ZIP。";
+    if (urls.count != 1 || ![@[@"app", @"dmg", @"zip", @"ipa"] containsObject:source.pathExtension.lowercaseString]) {
+        if (error) *error = @"請在 Finder 選擇一個 macOS App、DMG、ZIP 或本機開發版 IPA。";
         return;
     }
     NSURL *tool = [NSURL fileURLWithPath:[NSHomeDirectory()

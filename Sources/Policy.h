@@ -6,6 +6,7 @@ static NSURL *child(NSURL *root, NSString *name) {
     return [root URLByAppendingPathComponent:name];
 }
 
+#if !TARGET_OS_MACCATALYST
 static NSError *process(NSString *executable, NSArray<NSString *> *args, BOOL quiet) {
     NSTask *task = [NSTask new];
     task.executableURL = [NSURL fileURLWithPath:executable];
@@ -22,6 +23,7 @@ static NSError *process(NSString *executable, NSArray<NSString *> *args, BOOL qu
     if (task.terminationReason == NSTaskTerminationReasonExit && !task.terminationStatus) return nil;
     return problem([NSString stringWithFormat:@"%@ 驗證或執行失敗（%d）。", executable.lastPathComponent, task.terminationStatus]);
 }
+#endif
 
 static NSString *hexData(NSData *data) {
     if (![data isKindOfClass:NSData.class] || !data.length) return nil;
@@ -79,6 +81,10 @@ static NSDictionary *admit(Target *t, BOOL fromDownload, NSError **failure) {
         *failure = problem(@"未能識別應用程式的簽章或套件識別碼。");
         return nil;
     }
+    if (t.ios && (hosted || team.length || !(flags & 2) || fromDownload)) {
+        *failure = problem(@"只支援本機未簽署、沒有額外權限的 iOS 開發版本。");
+        return nil;
+    }
     if (hosted && (flags != 0x10000 || !team.length ||
                    [ents[@"com.apple.security.app-sandbox"] boolValue] ||
                    [ents[@"com.apple.security.cs.disable-library-validation"] boolValue])) {
@@ -86,9 +92,16 @@ static NSDictionary *admit(Target *t, BOOL fromDownload, NSError **failure) {
         return nil;
     }
     if (!assessed && (hosted || hasQuarantine(t.url) || hasQuarantine(t.binary))) {
+#if TARGET_OS_MACCATALYST
+        *failure = problem(@"IPA 開發副本需要額外系統評估，無法啟動。");
+        return nil;
+#else
         error = process(@"/usr/sbin/spctl", @[@"--assess", @"--type", @"execute", t.url.path], YES);
         if (error) { *failure = problem(@"macOS 未核准此應用程式。請檢查開發者簽章及公證。"); return nil; }
+#endif
     }
-    return @{@"ID":t.bundleID, @"CDHash":cdhash, @"Team":team,
-             @"Mode":hosted ? @"--hosted-app" : @"--arm-app", @"Downloaded":@(fromDownload)};
+    NSMutableDictionary *record = [@{@"ID":t.bundleID, @"CDHash":cdhash, @"Team":team,
+             @"Mode":hosted ? @"--hosted-app" : @"--arm-app", @"Downloaded":@(fromDownload)} mutableCopy];
+    if (t.ios) record[@"Platform"] = @"iOS";
+    return record;
 }

@@ -1,12 +1,12 @@
 # ArmBridge
 
-在 Intel 版 macOS 26 上安裝及執行符合條件的 ARM64 Mac 應用程式。安裝後，直接在 Finder 雙擊應用程式。每份相容版都包含自己的 HAO 轉譯引擎，毋須開啟選單或選擇執行模式。
+在 Intel 版 macOS 26 上安裝及執行符合條件的 ARM64 Mac 應用程式及[本機 iOS 開發版 IPA](Documentation/IPA.md)。安裝後，直接在 Finder 雙擊應用程式。每份相容版都包含自己的 HAO 轉譯引擎，毋須開啟選單或選擇執行模式。
 
 **目前是實驗版。** 在這部 Intel Mac 已驗證 Gemini 能恢復現有 Google 帳戶登入，並在臨時對話完成兩輪問答。尚未驗證登出後重新授權或其他帳戶的首次登入。[查看這次實測](Documentation/Validation.md)。
 
 ## 日常使用
 
-1. 把一個含單一應用程式的 `.dmg`、`.zip` 或已解壓的 `.app` 放進 `~/Applications/ArmBridge/Install`。保留原檔的話，可在 Finder 按住 Option 拖放複製。
+1. 把一個含單一應用程式的 `.dmg`、`.zip`、已解壓的 `.app` 或自己建置的未簽署 `.ipa` 放進 `~/Applications/ArmBridge/Install`。保留原檔的話，可在 Finder 按住 Option 拖放複製。
 2. 等候檔案複製、架構判斷及簽章檢查完成。這次 Gemini 約需 77 秒。安裝過程不會自動開啟應用程式。
 3. 返回上一層 `~/Applications/ArmBridge`，雙擊同名的相容版。可把這一份拖到 Dock。安裝完成後可以移走 Install 內的來源檔。
 
@@ -16,7 +16,7 @@
 
 ## Finder、Dock 與安裝路徑
 
-- 在 Finder 選一個受信任的 App、DMG 或 ZIP，右鍵選「服務」裡的「使用 ArmBridge 安裝並開啟」。系統服務會使用相同的檢查流程。只有明確選用這個動作或 `armbridge open` 才會在安裝後直接開啟。
+- 在 Finder 選一個受信任的 App、DMG、ZIP 或本機開發版 IPA，右鍵選「服務」裡的「使用 ArmBridge 安裝並開啟」。系統服務會使用相同的檢查流程。只有明確選用這個動作或 `armbridge open` 才會在安裝後直接開啟。
 - 把純 ARM 的 `.app` 直接複製到 `~/Applications/ArmBridge` 時，監察服務會在複製完成、簽章檢查通過後把它換成同名相容版。等候安裝完成才雙擊。這條路徑會將原件保存在同一層的隱藏 `.armbridge-saved-*` 目錄，請保留它，以便還原。若已有同名原件備份，服務會保留現狀。
 - 想保留來源路徑不變，請使用 `Install` 收件夾。外面的 `/Applications` 和 `~/Applications` 也只會建立額外一份相容版。
 - Dock 請釘選 `~/Applications/ArmBridge` 裡的相容版。安裝、更新或啟動時，ArmBridge 會檢查對應的釘選。若指向內層 ARM 原件或書籤失效，會核對簽章、備份該項目，再於原位重建釘選。安裝時也會處理指向本次安裝來源且簽章吻合的釘選。備份位於 `~/Library/Application Support/ArmBridge/Dock Backups`。
@@ -26,6 +26,7 @@
 
 ```sh
 armbridge open "$HOME/Downloads/Example.zip"
+armbridge open "$PWD/Example-iPad.ipa"
 armbridge integrate "$HOME/Applications/Example.app"
 armbridge restore "$HOME/Applications/Example.app"
 armbridge fix-dock "$HOME/Applications/ArmBridge/Example.app" --dry-run
@@ -97,9 +98,12 @@ brew --version
 | 含單一頂層 App 的 DMG | 在私有目錄唯讀掛載，完成後卸載，略過連結 |
 | 同一開發者簽署的直接內附 Helpers App | 獨立驗證，為支援的 ARM 輔助程式建立相容入口 |
 | 多個頂層 App、需輸入密碼或接受條款的 DMG | 請先在 Finder 處理，再把需要的 App 放入 Install |
-| PKG、iOS IPA、加密執行檔、要求 App Sandbox 或無法保留的限制 | 不自動轉譯 |
+| 本機未簽署的 iPhoneOS ARM64 IPA | 實驗性支援單一主程式，以 iPad 介面啟動。略過 PlugIns，不支援內附 Frameworks |
+| PKG、App Store 或已簽署的 IPA、加密執行檔、要求 App Sandbox 或無法保留的限制 | 不自動轉譯 |
 
-相容版使用獨立的套件識別碼和本機簽章。原版保存在相容版的 `Contents/Resources/ArmBridgeOriginal`，保留發行者簽章。下載的 App 須通過 macOS 評估。啟動前再次驗證原件和四個執行元件。發行者的帳戶權限、鑰匙圈群組以及系統授權不會轉授給轉譯器。只安裝信任的來源，請勿移除隔離屬性或關閉系統保護。
+**IPA 只供自己建置的受信任程式測試。** 相容版使用目前 Mac 使用者的權限，沒有 iOS App 沙盒。ArmBridge 保留來源 IPA，只在私人暫存目錄整理資源並簽署開發副本。從 Finder 或 `armbridge open` 啟動，讓系統建立 UIKit 視窗。詳見[建置方法、已驗證項目和限制](Documentation/IPA.md)。
+
+相容版使用獨立的套件識別碼和本機簽章。Mac App 原版或 IPA 開發副本保存在相容版的 `Contents/Resources/ArmBridgeOriginal`。Mac App 保留發行者簽章。下載的 Mac App 須通過 macOS 評估。啟動前再次驗證內層程式和四個執行元件。發行者的帳戶權限、鑰匙圈群組以及系統授權不會轉授給轉譯器。只安裝信任的來源，請勿移除隔離屬性或關閉系統保護。
 
 已實測 ARM64 用戶端呼叫原生沙盒 XPC 服務。本機 ad hoc 簽署且沒有額外權限的開發程式，可在獨立開發副本中建立對應的 ARM64 應用內 XPC 服務入口。原件及發行者簽章會保留。第三方 ARM XPC、外掛、獨立更新器、受限服務和依賴 ARM 專有框架的功能仍可能無法運作。已有的相容版包含安裝時的引擎。引擎更新後請重新安裝需要更新的應用程式。
 
