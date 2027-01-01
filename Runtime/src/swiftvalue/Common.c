@@ -287,26 +287,27 @@ static bool no_generic_context(const char *desc)
 static bool no_payload_spare_bits_find(const char *desc, const char *type_name,
                                        uint32_t size, uint32_t stride, uint32_t extra);
 #ifdef HAO_SWIFT_VALUE_RUNTIME
-/* Remembered per (descriptor, type name) with the layout asked about and the guest image generation:
- * the answer reads only the descriptor's image (dladdr, two section scans), and the walk asked it for
- * every Optional of a 9-byte multi-payload enum it met. */
-static hao_gmap spare_bits_answers = HAO_GMAP_INIT(5, 2, 6, 14);   /* (desc, name) -> size | stride << 32, extra, generation << 1 | answer */
+/* Include the image generation in the key. A published row is immutable:
+ * after another image loads, the old row must not prevent caching a fresh
+ * proof. Otherwise each subsequent walk repeats dladdr and two section
+ * scans. Keep the layout checks and the five-word entry size. */
+static hao_gmap spare_bits_answers = HAO_GMAP_INIT(5, 3, 6, 14);   /* (desc, name, gen) -> size | stride << 32, extra << 1 | answer */
 #endif
 static bool no_payload_spare_bits(const char *desc, const char *type_name,
                                   uint32_t size, uint32_t stride, uint32_t extra)
 {
 #ifdef HAO_SWIFT_VALUE_RUNTIME
-    uint64_t key[2] = {(uint64_t)(uintptr_t)desc, (uint64_t)(uintptr_t)type_name};
     uint64_t layout = size | (uint64_t)stride << 32, gen = hao_image_generation();
+    uint64_t key[3] = {(uint64_t)(uintptr_t)desc, (uint64_t)(uintptr_t)type_name, gen};
     const uint64_t *e = desc && type_name ? hao_gmap_get(&spare_bits_answers, key) : NULL;
-    if (e && e[2] == layout && e[3] == extra && e[4] >> 1 == gen) return e[4] & 1;
+    if (e && e[3] == layout && e[4] >> 1 == extra) return e[4] & 1;
     bool ok = no_payload_spare_bits_find(desc, type_name, size, stride, extra);
     if (!e && desc && type_name && gen == hao_image_generation()) {
         hao_crit_enter(); pthread_mutex_lock(&names_lock);
         bool fresh;
         uint64_t *slot = hao_gmap_claim(&spare_bits_answers, key, &fresh);
         if (slot && fresh) {
-            slot[2] = layout; slot[3] = extra; slot[4] = gen << 1 | ok;
+            slot[3] = layout; slot[4] = (uint64_t)extra << 1 | ok;
             hao_gmap_publish(&spare_bits_answers, slot, key);
         }
         pthread_mutex_unlock(&names_lock); hao_crit_leave();
@@ -643,7 +644,9 @@ static int byte_case(const void *type, const void *value, int keep, int plan_onl
     return ((const unsigned char *)value)[plan.offset] == 256 - plan.consumed;
 }
 
-static bool string_reference_enum(const void *m, const void *value, const char *desc)
+/* Metadata proof only. The caller must still read the current discriminator,
+ * including on the second and subsequent visits to the same storage. */
+static bool string_reference_layout(const void *m, const char *desc)
 {
     const witnesses *v = vwt(m);
     if (!no_generic_context(desc) || u32(desc + 20) != 2 || u32(desc + 24) ||
@@ -655,9 +658,20 @@ static bool string_reference_enum(const void *m, const void *value, const char *
     if (!string || vwt(string)->size != 16 || vwt(string)->stride != 16 || (vwt(string)->flags & 255) != 7) return false;
     const void *a = field_type(fields + 16, desc), *b = field_type(fields + 28, desc);
     kind_fn *kind = HAO_DLSYM("swift_getMetadataKind");
-    bool layout = (a == string && b && kind(b) == 0 && reference_shape(b,0)) ||
-                  (b == string && a && kind(a) == 0 && reference_shape(a,0));
-    return layout && ((const unsigned char *)value)[16] < 2;
+    return kind && ((a == string && b && kind(b) == 0 && reference_shape(b,0)) ||
+                    (b == string && a && kind(a) == 0 && reference_shape(a,0)));
+}
+
+int common_string_reference_layout(const void *type)
+{
+#ifdef DISABLE_COMMON_LEAVES
+    return 0;
+#else
+    kind_fn *kind = HAO_DLSYM("swift_getMetadataKind");
+    if (!kind || !type || kind(type) != 0x201 || (vwt(type)->flags & 0x01900000)) return 0;
+    const char *desc = ((const char *const *)type)[1];
+    return desc && (u32(desc) & 31) == 18 && string_reference_layout(type,desc);
+#endif
 }
 
 static bool compact_strong_enum(const void *m, const void *value, const char *desc)
@@ -905,5 +919,7 @@ int common_leaf_value(const void *type, const void *value)
     if (!(u32(desc + 20) & 0xffffff) && cases > 0 && cases <= 256 && v->size == 1 &&
         v->stride == 1 && !(v->flags & 0x100ff) && v->extra == 256 - cases)
         return *(const unsigned char *)value < cases;
-    return scalar_single_enum(type,value,desc) || string_reference_enum(type,value,desc) || compact_strong_enum(type,value,desc);
+    return scalar_single_enum(type,value,desc) ||
+           (string_reference_layout(type,desc) && ((const unsigned char *)value)[16] < 2) ||
+           compact_strong_enum(type,value,desc);
 }

@@ -108,6 +108,9 @@ typedef struct {
 } audit_entry;
 int collect_audit_patches(const void *type, const void *value, empty_patch *out, unsigned capacity, int existentials,
                           audit_entry *entries, unsigned max, unsigned *n);
+/* A hit certifies this exact guest value without changing any bytes.
+ * A miss requires the usual walk, including all rejection checks. */
+int witness_tags(const void *type, const void *value);
 int collect_witness_patches(const void *type, const void *value, empty_patch *out, unsigned capacity);
 /* The same, where each struct on an extra-inhabitant path (other than Array and String) must be one
  * KNOWN_LAYOUT accepts: the outer nils guest code can read inline, for a nil a native witness made. */

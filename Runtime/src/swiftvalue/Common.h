@@ -7,6 +7,8 @@
  * caller contracts. This proves selected enum storage/ownership classes; it
  * does not establish those contracts from arbitrary bytes or metadata. */
 int common_leaf_value(const void *type, const void *value);
+/* Two-case String/reference layout. common_leaf_value still requires byte 16 < 2. */
+int common_string_reference_layout(const void *type);
 /* swift_getTypeByMangledNameInContext2(name, n, desc, args), remembered per (name, args or desc). */
 const void *resolve_type_name(const char *name, size_t n, const void *desc, const void *const *args);
 void resolve_names_fork_child(void);

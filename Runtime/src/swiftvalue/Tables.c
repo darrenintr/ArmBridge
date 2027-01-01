@@ -8,34 +8,25 @@
 #include "hao/gmap.h"
 #include "hao/macho.h"
 #include "hao/runtime.h"
-#include <dlfcn.h>
 #include <mach-o/loader.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <string.h>
 
-/* Row format 2: the counts and flags, then the arm64 XI count, both
- * architectures' extra tag bits, and for rows without flag 4 the common
- * spare-bit masks of both, mask_bytes bytes from mask_offset. */
-#define HAO_MPENUM_ROWS 2
-/* Inline strings keep these immutable rows free of dyld pointer fixups.
- * A larger future generated mask must fail the build, never truncate. */
-#pragma clang diagnostic push
-#pragma clang diagnostic error "-Wexcess-initializers"
-static const struct {
-    char uuid[33]; uint64_t offset;
-    uint32_t payload, empty, xi, flags, arm_xi, x86_extra_bits, arm_extra_bits, mask_offset, mask_bytes;
-    char x86_mask[512], arm_mask[512];
-} mpenums[] = {
-#include "mpenum_gen.inc"
-};
-#pragma clang diagnostic pop
+/* Key-only probes avoid paging in unrelated masks during the first text
+ * layout. tools/pack_mpenums.c emits immutable, pointer-free arrays. */
+typedef struct {
+    uint32_t payload, empty, xi, flags, arm_xi, x86_extra_bits, arm_extra_bits;
+    uint32_t mask_offset, mask_bytes, pos;
+} packed_layout;
+#include "mpenums_packed.inc"
+
 static mpenum_row row_at(long at)
 {
-    return (mpenum_row){mpenums[at].payload, mpenums[at].empty, mpenums[at].xi, mpenums[at].flags,
-                        mpenums[at].arm_xi, mpenums[at].x86_extra_bits, mpenums[at].arm_extra_bits,
-                        mpenums[at].mask_offset, mpenums[at].mask_bytes,
-                        (const unsigned char *)mpenums[at].x86_mask, (const unsigned char *)mpenums[at].arm_mask};
+    const packed_layout *r = layouts + at;
+    const unsigned char *x86 = masks + r->pos;
+    return (mpenum_row){r->payload, r->empty, r->xi, r->flags, r->arm_xi, r->x86_extra_bits,
+                        r->arm_extra_bits, r->mask_offset, r->mask_bytes, x86, x86 + r->mask_bytes};
 }
 static const struct { const char *uuid; uint64_t offset; char change; } archdiffs[] = {
 #include "archdiff_gen.inc"
@@ -66,7 +57,7 @@ int mpenum_lookup(const uint8_t uuid[16], uint64_t offset, mpenum_row *out)
 {
     char text[33];
     hex(uuid, text);
-    long at = FIND(mpenums, text, offset);
+    long at = FIND(mpenum_keys, text, offset);
     if (at < 0) return 0;
     if (out) *out = row_at(at);
     return 1;
@@ -102,6 +93,19 @@ static hao_gmap rows_by_descriptor = HAO_GMAP_INIT(2, 1, 6, 14);
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 void tables_fork_child(void) { lock = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER; }
 
+/* A guest descriptor already has the arm64 layout. For a native descriptor
+ * the tables need only the image identity and offset, never a symbol. */
+static bool descriptor_place(uint64_t desc, char uuid[33], uint64_t *offset)
+{
+    if (!desc || hao_image_for_addr(desc)) return false;
+    const struct mach_header_64 *h = (const void *)dyld_image_header_containing_address((const void *)(uintptr_t)desc);
+    uint8_t id[16];
+    if (!h || (uintptr_t)h >= desc || !header_uuid(h, id)) return false;
+    hex(id, uuid);
+    *offset = desc - (uintptr_t)h;
+    return true;
+}
+
 static uint64_t rows_of(const void *type)
 {
     if (!type) return 0;
@@ -112,16 +116,10 @@ static uint64_t rows_of(const void *type)
     const uint64_t *e = hao_gmap_get1(&rows_by_descriptor, desc);
     if (e) return e[1];
     uint64_t word = 0;
-    Dl_info info;
-    uint8_t uuid[16];
-    /* A guest image's descriptor: its layout is the arm64 one by definition. */
-    if (!hao_image_for_addr(desc) && dladdr((const void *)(uintptr_t)desc, &info) && info.dli_fbase &&
-        (uint64_t)(uintptr_t)info.dli_fbase < desc &&
-        header_uuid((const struct mach_header_64 *)info.dli_fbase, uuid)) {
-        char text[33];
-        hex(uuid, text);
-        uint64_t offset = desc - (uint64_t)(uintptr_t)info.dli_fbase;
-        long a = FIND(archdiffs, text, offset), m = FIND(mpenums, text, offset);
+    char text[33];
+    uint64_t offset;
+    if (descriptor_place(desc, text, &offset)) {
+        long a = FIND(archdiffs, text, offset), m = FIND(mpenum_keys, text, offset);
         word = (a >= 0 ? (uint64_t)(unsigned char)archdiffs[a].change : 0) | (m >= 0 ? (uint64_t)(m + 1) << 8 : 0);
     }
     hao_crit_enter(); pthread_mutex_lock(&lock);
@@ -137,15 +135,7 @@ int native_type_place(const void *type, char uuid[33], uint64_t *offset)
     if (!type) return 0;
     uintptr_t kind = *(const uintptr_t *)type;
     uint64_t desc = (uint64_t)(uintptr_t)((const void *const *)type)[1];
-    Dl_info info;
-    uint8_t id[16];
-    if ((kind != 0x200 && kind != 0x201) || !desc || hao_image_for_addr(desc) ||
-        !dladdr((const void *)(uintptr_t)desc, &info) || !info.dli_fbase ||
-        (uint64_t)(uintptr_t)info.dli_fbase >= desc || !header_uuid((const struct mach_header_64 *)info.dli_fbase, id))
-        return 0;
-    hex(id, uuid);
-    *offset = desc - (uint64_t)(uintptr_t)info.dli_fbase;
-    return 1;
+    return (kind == 0x200 || kind == 0x201) && descriptor_place(desc, uuid, offset);
 }
 
 int mpenum_type(const void *type, mpenum_row *out)

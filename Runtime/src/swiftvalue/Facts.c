@@ -591,8 +591,7 @@ static bool guest_addr(uint64_t a) { return hao_image_for_addr(a) != NULL; }
 /* An address in a native image dyld loaded: not the heap, not a guest image. */
 static bool native_addr(uint64_t a)
 {
-    Dl_info i = {0};
-    return a >= 4096 && !guest_addr(a) && dladdr((const void *)(uintptr_t)a, &i) && i.dli_fbase;
+    return a >= 4096 && !guest_addr(a) && dyld_image_header_containing_address((const void *)(uintptr_t)a);
 }
 static bool native_code(uint64_t f) { return native_addr(f) && !hao_image_for_code(f) && !hao_guest_of_entry(f) && !hao_is_trap(f); }
 typedef struct { const void *metadata; uintptr_t state; } facts_response;
@@ -776,10 +775,10 @@ static bool native_identity(const void *type, unsigned depth, uint64_t *seen)
  * lies in any other image or in none. */
 static void reached(uint64_t *seen, uint64_t a)
 {
-    Dl_info info = {0};
     uint64_t uuid[2] = {0};
     if (!seen) return;
-    const char *name = dladdr((const void *)(uintptr_t)a, &info) && info.dli_fbase ? header_identity(info.dli_fbase, uuid) : NULL;
+    const struct mach_header *h = dyld_image_header_containing_address((const void *)(uintptr_t)a);
+    const char *name = h ? header_identity(h, uuid) : NULL;
     for (unsigned i = 0; name && i < NLIBRARIES; ++i)
         if (!strcmp(name, libraries[i].path) && uuid_is(uuid, libraries[i].uuid)) { *seen |= UINT64_C(1) << i; return; }
     *seen |= UINT64_C(1) << 63;
@@ -1249,7 +1248,7 @@ static int verdict_row(char v)
 }
 /* Whether metadata at T was laid down in a cache image's file: inside the
  * shared cache region (which is reserved far past the cache's mappings, so
- * run-time allocations can land in it), inside an image's section (dladdr),
+ * run-time allocations can land in it), inside an image's section,
  * and not a zero-fill one, where libswiftCore's first metadata allocations
  * are made (its initial allocation pool). */
 static bool in_cache_data(uint64_t t)
@@ -1262,12 +1261,9 @@ static bool in_cache_data(uint64_t t)
         __atomic_store_n(&cache_lo, lo, __ATOMIC_RELAXED);
         __atomic_store_n(&cache_hi, lo && size ? lo + size : 1, __ATOMIC_RELEASE);
     }
-    Dl_info info;
-    if (t < __atomic_load_n(&cache_lo, __ATOMIC_RELAXED) || t >= cache_hi || !dladdr((const void *)(uintptr_t)t, &info) ||
-        !info.dli_fbase)
-        return false;
-    const struct mach_header_64 *h = info.dli_fbase;
-    if (h->magic != MH_MAGIC_64 || h->sizeofcmds > (1u << 24)) return false;
+    if (t < __atomic_load_n(&cache_lo, __ATOMIC_RELAXED) || t >= cache_hi) return false;
+    const struct mach_header_64 *h = (const void *)dyld_image_header_containing_address((const void *)(uintptr_t)t);
+    if (!h || h->magic != MH_MAGIC_64 || h->sizeofcmds > (1u << 24)) return false;
     const uint8_t *p = (const uint8_t *)(h + 1), *end = p + h->sizeofcmds;
     uint64_t slide = 0;
     bool text = false;

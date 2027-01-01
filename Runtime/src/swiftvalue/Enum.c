@@ -33,6 +33,7 @@
 #include "Enum.h"
 #include "Common.h"
 #include <dlfcn.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <string.h>
 #ifdef HAO_SWIFT_VALUE_RUNTIME
@@ -455,6 +456,19 @@ static unsigned runtime_tags(uint64_t payload_size, unsigned payload_cases, unsi
 }
 
 typedef struct { uint64_t extent; unsigned count; } runtime_multi_layout;
+/* Reject compiler-fixed enums (including SwiftUI.Text.Storage) before
+ * enum_facts_of resolves every payload's mangled name. A runtime layout
+ * must carry the payload-size word checked in runtime_multi_of. Keep the
+ * uncached check below independent of this filter. */
+static bool runtime_multi_candidate(const void *type)
+{
+    kind_fn *kind = HAO_DLSYM("swift_getMetadataKind");
+    if (!type || !kind || kind(type) != 0x201) return false;
+    const char *desc = ((const void *const *)type)[1];
+    unsigned word = u32(desc + 20) >> 24;
+    return word >= 2 && word <= 64;
+}
+
 static int runtime_multi_of(const void *type, const enum_facts *f, const void *arg, void *out_)
 {
     (void)arg;
@@ -500,7 +514,7 @@ static int payloads_with(const void *type, const enum_facts *f, const void **pay
 }
 int enum_payloads(const void *type, const void **payloads, uint64_t *extent)
 {
-    int n = payloads_with(type, enum_facts_of(type), payloads, extent);
+    int n = runtime_multi_candidate(type) ? payloads_with(type, enum_facts_of(type), payloads, extent) : 0;
     if (enum_check()) {
         const void *again[HAO_SV_MAX_ENUM_PAYLOADS];
         uint64_t e = 0;
@@ -541,7 +555,7 @@ int discover_enum_case(const void *type, const void *value, enum_case_plan *out)
 {
     enum_case_plan plan;
     memset(&plan, 0, sizeof plan);
-    int r = enum_case_with(type, enum_facts_of(type), value, &plan);
+    int r = runtime_multi_candidate(type) ? enum_case_with(type, enum_facts_of(type), value, &plan) : 0;
     if (enum_check()) {
         enum_case_plan again;
         memset(&again, 0, sizeof again);

@@ -154,6 +154,18 @@ void hao_sv_profile_report(FILE *f)
 #else
 #define VP(r, i, n) ((void)0)
 #endif
+/* Share the symbol lookup sites across discovery, ownership checks and
+ * the actual walk. Each gets fresh scratch state and its own policy. */
+static inline reflection reflection_for(int existentials)
+{
+    return (reflection){
+        .kind = HAO_DLSYM("swift_getMetadataKind"),
+        .count = reflect_count_fn(), .offset = reflect_offset_fn(), .field = reflect_field_fn(),
+        .array = HAO_DLSYM("$sSaMn"), .optional = HAO_DLSYM("$sSqMn"), .string = HAO_DLSYM("$sSSN"),
+        .existentials = existentials,
+    };
+}
+
 static void nominals(reflection *r)
 {
     r->set = HAO_DLSYM("$sShMn");
@@ -440,13 +452,7 @@ static int selected_leaf(reflection *r, const void *type, uintptr_t kind, empty_
 
 static int discover(const void *type, empty_plan *out, int existentials)
 {
-    reflection r = {
-        HAO_DLSYM("swift_getMetadataKind"),
-        reflect_count_fn(),
-        reflect_offset_fn(),
-        reflect_field_fn(),
-        HAO_DLSYM("$sSaMn"), HAO_DLSYM("$sSqMn"), HAO_DLSYM("$sSSN"), NULL, existentials,
-    };
+    reflection r = reflection_for(existentials);
     nominals(&r);
     if (!type || !r.kind || !r.count || !r.offset || !r.field || !r.array || !r.optional ||
         r.kind(type) != 0x202) return 0;
@@ -744,13 +750,7 @@ static int xi_patterns(const xi_enum *e, uint32_t k, unsigned char *x86, unsigne
 
 int translated_nil_type(const void *type)
 {
-    reflection r = {
-        HAO_DLSYM("swift_getMetadataKind"),
-        reflect_count_fn(),
-        reflect_offset_fn(),
-        reflect_field_fn(),
-        HAO_DLSYM("$sSaMn"), HAO_DLSYM("$sSqMn"), HAO_DLSYM("$sSSN"), NULL, 1,
-    };
+    reflection r = reflection_for(1);
     xi_enum e;
     if (!type || !r.kind || !r.count || !r.offset || !r.field || !r.optional || r.kind(type) != 0x202 ||
         ((const void *const *)type)[1] != r.optional) return 0;
@@ -848,13 +848,7 @@ static int arm_xi(reflection *r, const void *type, unsigned depth, uint32_t *out
 
 int arm_struct_xi(const void *const *fields, const uint8_t *tags, size_t n, uint32_t *out)
 {
-    reflection r = {
-        HAO_DLSYM("swift_getMetadataKind"),
-        reflect_count_fn(),
-        reflect_offset_fn(),
-        reflect_field_fn(),
-        HAO_DLSYM("$sSaMn"), HAO_DLSYM("$sSqMn"), HAO_DLSYM("$sSSN"), NULL, 0,
-    };
+    reflection r = reflection_for(0);
     if (!r.kind || !r.count || !r.field || !r.optional || n > 4096) return 0;
     uint32_t best = 0;
     int any = 0;
@@ -1052,13 +1046,7 @@ static int scalar_only_walk(reflection *r, const void *type, unsigned depth)
 
 int xi_native_owned(const void *type)
 {
-    reflection r = {
-        HAO_DLSYM("swift_getMetadataKind"),
-        reflect_count_fn(),
-        reflect_offset_fn(),
-        reflect_field_fn(),
-        HAO_DLSYM("$sSaMn"), HAO_DLSYM("$sSqMn"), HAO_DLSYM("$sSSN"), NULL, 1,
-    };
+    reflection r = reflection_for(1);
     if (!type || !r.kind || !r.count || !r.field || !r.optional) return 0;
     for (unsigned depth = 0; depth <= HAO_SV_DEPTH_LIMIT; ++depth) {
         const void *const *m = type;
@@ -1084,13 +1072,7 @@ int xi_native_owned(const void *type)
 
 int guest_owned_type(const void *type)
 {
-    reflection r = {
-        HAO_DLSYM("swift_getMetadataKind"),
-        reflect_count_fn(),
-        reflect_offset_fn(),
-        reflect_field_fn(),
-        HAO_DLSYM("$sSaMn"), HAO_DLSYM("$sSqMn"), HAO_DLSYM("$sSSN"), NULL, 1,
-    };
+    reflection r = reflection_for(1);
     if (!type || !r.kind || !r.optional) return 0;
     const void *const *m = type;
     if (guest_witnessed(&r,type)) return 1;
@@ -1131,13 +1113,7 @@ static int runtime_laid_enum(reflection *r, const void *type, int *whole)
 
 int settled_node(const void *type, int *whole)
 {
-    reflection r = {
-        HAO_DLSYM("swift_getMetadataKind"),
-        reflect_count_fn(),
-        reflect_offset_fn(),
-        reflect_field_fn(),
-        HAO_DLSYM("$sSaMn"), HAO_DLSYM("$sSqMn"), HAO_DLSYM("$sSSN"), NULL, 1,
-    };
+    reflection r = reflection_for(1);
     nominals(&r);
     *whole = 0;
     if (!type || !r.kind || !r.count || !r.offset || !r.field || !r.array || !r.optional) return 0;
@@ -1158,13 +1134,9 @@ int settled_node(const void *type, int *whole)
     /* A listed type is settled only where hao gave its native metadata the
      * arm64 layout and verified it (Swift.Float16: src/swift.c). */
     if (guest_laid_listed(type) && !hao_swift_relaid_type(type)) return 0;
-    /* A POD of fewer than 8 bytes with no extra inhabitants holds no pointer
-     * and no nil: its bytes mean the same to both. */
-    if (v->size < 8 && !(v->flags & 0x10000) && !v->extra) { *whole = 1; return 1; }
-    if (scalar_only(&r,type,0)) { *whole = 1; return 1; }
-    /* The walk's own rules for these (collect): no pointer word in fewer than 8 bytes; a native type its
-     * module did not freeze, with no generic argument, and Optionals of it, made and read by native code only. */
-    if (v->size < 8 || native_owned_opaque(&r,type)) { *whole = 1; return 1; }
+    /* Apply collect's size and native ownership rules before the
+     * recursive scalar proof. Neither needs to reflect private fields. */
+    if (v->size < 8 || native_owned_opaque(&r,type) || scalar_only(&r,type,0)) { *whole = 1; return 1; }
     switch (kind) {
     case 0x200: case 0x301: return known_fields(&r,type) >= 0;   /* by its fields, where they are known */
     case 0x202: {                       /* by its payload, once its own nil reads alike */
@@ -2719,7 +2691,7 @@ static int plain_aggregate(reflection *r, const void *type)
  * 2026-12-02: most of its main thread); its plan has a few. Not in a survey (whose bookkeeping is per
  * aggregate) nor under the differential check (noprune). */
 enum { FLAT_COLLECT, FLAT_WEAK };   /* WEAK: live weak ObjC storage refuses (field_at), else collect */
-enum { FIELD_GENERIC, FIELD_BODY, FIELD_STRING, FIELD_POINTER_OPTIONAL,
+enum { FIELD_GENERIC, FIELD_BODY, FIELD_STRING, FIELD_STRING_REFERENCE, FIELD_POINTER_OPTIONAL,
        FIELD_FUNCTION_OPTIONAL, FIELD_TAG_OPTIONAL, FIELD_BYTE_OPTIONAL, FIELD_POD_OPTIONAL };
 typedef struct {
     uint16_t op, opaque;
@@ -2737,7 +2709,7 @@ typedef struct {
     field_operation operation;
     flat_plan *payload;   /* owned, immutable present-payload program; never a live value */
 } flat_leaf;
-struct flat_plan { uint32_t n, passes, aggregate; flat_leaf leaf[]; };
+struct flat_plan { uint32_t n, passes, aggregate, tags_only; flat_leaf leaf[]; };
 enum { FLAT_MAX_LEAVES = 4096, FLAT_PAYLOAD_DEPTH = 16 };
 static hao_gmap flat_plans = HAO_GMAP_INIT(5, 4, 8, 16);   /* (metadata, generation, depth|mode, known_layout) -> plan */
 
@@ -2840,6 +2812,9 @@ static field_operation field_operation_for(reflection *r, const void *type, unsi
     r->opaque += p.opaque;
     if (type == r->string) {
         if (selected(r,type,&p.empty,0)) p.op = FIELD_STRING;
+    } else if (kind == 0x201 && common_string_reference_layout(type)) {
+        p.op = FIELD_STRING_REFERENCE;
+        p.at = 16;
     } else if (kind == 0x202) {
         const witnesses *payload = vwt(m[2]);
         unsigned rule = optional_first_rule(r,type);
@@ -2901,6 +2876,11 @@ static int field_value(reflection *r, const flat_leaf *l, const unsigned char *v
     const field_operation *p = &l->operation;
     uint64_t word;
     switch (p->op) {
+    case FIELD_STRING_REFERENCE:
+        if (value[p->at] >= 2)
+            return collect_body(r,l->type,0x201,value,base,out,capacity,used,l->depth);
+        r->passes |= HAO_SV_PASS_IDENTICAL;
+        return 1;
     case FIELD_STRING:
         memcpy(&word,value + p->empty.offset,8);
         r->passes |= HAO_SV_PASS_OWNED;
@@ -2996,7 +2976,7 @@ static flat_plan *flat_payload(reflection *r, const flat_leaf *parent, unsigned 
         field_operation operation = field_operation_for(r,type,depth);
         if (operation.op && (plan = malloc(sizeof *plan + sizeof(flat_leaf)))) {
             *remaining -= 1;
-            plan->n = 1; plan->passes = 0; plan->aggregate = 0;
+            plan->n = 1; plan->passes = 0; plan->aggregate = plan->tags_only = 0;
             flat_leaf *l = &plan->leaf[0];
             *l = (flat_leaf){.type = type, .parent = parent->type, .depth = depth, .operation = operation};
             l->payload = flat_payload(r,l,level + 1,remaining);
@@ -3016,7 +2996,7 @@ static flat_plan *flat_build_nested(reflection *r, const void *type, unsigned de
     flat_plan *plan = malloc(sizeof *plan + lcap * sizeof(flat_leaf));
     unsigned passes = 0;
     int ok = plan != NULL;
-    if (plan) { plan->n = 0; plan->aggregate = 1; }
+    if (plan) { plan->n = 0; plan->aggregate = plan->tags_only = 1; }
     if (ok) s[n++] = (frame){type, 0, depth, 0, known_fields(r,type)};
     while (ok && n) {
         frame *f = &s[n - 1];
@@ -3059,6 +3039,17 @@ static flat_plan *flat_build_nested(reflection *r, const void *type, unsigned de
         plan->n = (uint32_t)nl;   /* flat_free also owns fully built subtrees on failure */
         l->operation = field_operation_for(r,child,l->depth);
         l->payload = flat_payload(r,l,level,remaining);
+        /* A scalar wrapper (CGFloat, Int, ...) may itself be a plain
+         * aggregate with every field settled. Fold its pass classes into
+         * the present arm only. The absent arm never reads the payload. */
+        if (l->payload && !l->payload->n && l->payload->passes) {
+            l->operation.payload_pass = l->payload->passes;
+            flat_free(l->payload);
+            l->payload = NULL;
+        }
+        if (weak || (l->operation.op != FIELD_STRING_REFERENCE &&
+                     !(l->operation.op == FIELD_POD_OPTIONAL && l->operation.payload_pass)))
+            plan->tags_only = 0;
     }
     if (s != local) free(s);
     if (!ok) { flat_free(plan); return NULL; }
@@ -3069,14 +3060,18 @@ static flat_plan *flat_build_nested(reflection *r, const void *type, unsigned de
     return plan;
 }
 
+static uint64_t flat_mode(const reflection *r, unsigned depth)
+{
+    return (uint64_t)depth | (uint64_t)(r->existentials ? 1 : 0) << 16 | (uint64_t)(r->boxed ? 1 : 0) << 17 |
+           (uint64_t)(r->opaque ? 1 : 0) << 18 | (uint64_t)(unsigned)r->source << 20;
+}
+
 /* TYPE's plan for this walk (flat_build), made once; NULL where there is none or none may be kept. */
 static flat_plan *flat_plan_for(reflection *r, const void *type, unsigned depth)
 {
     uint64_t gen = r->gen ? r->gen : walk_memo_generation();
     if (!gen) return NULL;
-    uint64_t mode = (uint64_t)depth | (uint64_t)(r->existentials ? 1 : 0) << 16 | (uint64_t)(r->boxed ? 1 : 0) << 17 |
-                    (uint64_t)(r->opaque ? 1 : 0) << 18 | (uint64_t)(unsigned)r->source << 20;
-    uint64_t key[4] = {(uint64_t)(uintptr_t)type, gen, mode, (uint64_t)(uintptr_t)r->known_layout};
+    uint64_t key[4] = {(uint64_t)(uintptr_t)type, gen, flat_mode(r,depth), (uint64_t)(uintptr_t)r->known_layout};
     const uint64_t *e = hao_gmap_get(&flat_plans,key);
     if (e) return (flat_plan *)(uintptr_t)e[4];
     unsigned remaining = FLAT_MAX_LEAVES;
@@ -3088,6 +3083,33 @@ static flat_plan *flat_plan_for(reflection *r, const void *type, unsigned depth)
     if (e && e[4] != value) { flat_free(plan); return (flat_plan *)(uintptr_t)e[4]; }   /* another thread's, kept */
     if (!e) { flat_free(plan); return NULL; }                                             /* the table is full */
     return plan;   /* kept for the life of the process (never freed) */
+}
+
+/* Guest calls to native value witnesses repeatedly copy and destroy the same
+ * view types. A published root plan has already passed collect's metadata
+ * checks for this exact generation and mode. If its only remaining decisions
+ * are two-way tags, check those live bytes in order. A miss, unknown tag or
+ * other operation leaves all output untouched for the ordinary walk. */
+static int root_tags(uint64_t gen, const void *type, const unsigned char *value, unsigned *result)
+{
+    /* A published guest witness plan already resolved the reflection
+     * functions and nominals. Re-read the live tags before allocating or
+     * initializing a full reflection context for every copy and destroy. */
+    static const reflection guest = {.existentials = 1, .source = HAO_SV_SOURCE_GUEST};
+    uint64_t key[4] = {(uint64_t)(uintptr_t)type, gen, flat_mode(&guest,0), 0};
+    const uint64_t *e = hao_gmap_get(&flat_plans,key);
+    const flat_plan *p = e ? (const flat_plan *)(uintptr_t)e[4] : NULL;
+    if (!p || !p->tags_only) return 0;
+    unsigned passes = p->passes;
+    for (uint32_t i = 0; i < p->n; ++i) {
+        const flat_leaf *l = p->leaf + i;
+        unsigned tag = value[l->offset + l->operation.at];
+        if (tag > 1) return 0;
+        passes |= l->operation.op == FIELD_STRING_REFERENCE ? HAO_SV_PASS_IDENTICAL :
+                  tag ? HAO_SV_PASS_INACTIVE : l->operation.payload_pass;
+    }
+    if (result) *result = passes;
+    return 1;
 }
 
 /* aggregate_walk of TYPE at VALUE by its plan: the same patches, result, unresolved type and pass classes. */
@@ -3254,14 +3276,10 @@ static int collect_patches_run(const void *type, const void *value, empty_patch 
 #ifdef HAO_VALUE_PROFILE
     uint64_t profile_start = hao_opt.metadata_count && !noprune ? mach_absolute_time() : 0;
 #endif
-    reflection r = {
-        HAO_DLSYM("swift_getMetadataKind") ? metadata_kind : NULL,
-        reflect_count_fn(),
-        reflect_offset_fn(),
-        reflect_field_fn(),
-        HAO_DLSYM("$sSaMn"), HAO_DLSYM("$sSqMn"), HAO_DLSYM("$sSSN"), NULL, existentials,
-        known_layout, 0, survey_mode,
-    };
+    reflection r = reflection_for(existentials);
+    if (r.kind) r.kind = metadata_kind;
+    r.known_layout = known_layout;
+    r.survey = survey_mode;
 #ifdef HAO_VALUE_PROFILE
     r.profiling = profile_start != 0;
 #endif
@@ -3298,11 +3316,32 @@ static int prune_check(void)
     if (on < 0) { const char *v = hao_test_switches ? getenv("HAO_SV_PRUNE_CHECK") : NULL; on = v && *v && strcmp(v, "0"); }
     return on;
 }
+/* No patch scratch or full reflection context on an already certified
+ * root. Profiling and differential mode must still see the whole walk. */
+int witness_tags(const void *type, const void *value)
+{
+#ifdef HAO_VALUE_PROFILE
+    if (hao_opt.metadata_count) return 0;
+#endif
+    if (!value || prune_check()) return 0;
+    uint64_t gen = walk_memo_generation();
+    return gen && root_tags(gen,type,value,NULL);
+}
+
 static int collect_patches(const void *type, const void *value, empty_patch *out,
                            unsigned capacity, const void **unresolved, int existentials,
                            int (*known_layout)(const void *), int survey_mode, unsigned *passes)
 {
-    int n = collect_patches_run(type,value,out,capacity,unresolved,existentials,known_layout,survey_mode,passes,0);
+    int n;
+    uint64_t gen;
+    if (existentials == (1 | HAO_SV_SOURCE_GUEST) && !survey_mode && !known_layout && type && value && out &&
+#ifdef HAO_VALUE_PROFILE
+        !hao_opt.metadata_count &&
+#endif
+        (gen = walk_memo_generation()) && root_tags(gen,type,value,passes)) {
+        if (unresolved) *unresolved = NULL;
+        n = 0;
+    } else n = collect_patches_run(type,value,out,capacity,unresolved,existentials,known_layout,survey_mode,passes,0);
     if (!prune_check() || survey_mode) return n;   /* a survey prints; it neither prunes nor plans */
     empty_patch *full = calloc(capacity ? capacity : 1, sizeof *full);
     if (!full) return n;
@@ -3353,14 +3392,8 @@ int collect_partial_patches(const void *type, const void *value, empty_patch *ou
 int collect_audit_patches(const void *type, const void *value, empty_patch *out, unsigned capacity, int existentials,
                           audit_entry *entries, unsigned max, unsigned *n)
 {
-    reflection r = {
-        HAO_DLSYM("swift_getMetadataKind"),
-        reflect_count_fn(),
-        reflect_offset_fn(),
-        reflect_field_fn(),
-        HAO_DLSYM("$sSaMn"), HAO_DLSYM("$sSqMn"), HAO_DLSYM("$sSSN"), NULL, existentials,
-        NULL, 0, 3,
-    };
+    reflection r = reflection_for(existentials);
+    r.survey = 3;
     nominals(&r);
     r.source = existentials & (HAO_SV_SOURCE_GUEST | HAO_SV_SOURCE_NATIVE);
     r.existentials = existentials & 1;

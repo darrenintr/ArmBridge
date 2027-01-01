@@ -499,6 +499,16 @@ $(B)/hao-stub-dev: src/front/stub.c $(B)/libhao.dylib $(MIN_STAMP)
 # Swift callback islands share the bounded VM-hole allocator.
 $(B)/swiftmeta.o: src/near_map.h
 
+# Pack for the runtime with a native build tool, even when cross-compiling.
+$(B)/pack_mpenums: tools/pack_mpenums.c src/mpenum_gen.inc include/hao/gen_stamp.h $(MIN_STAMP)
+	$(CC) -std=gnu11 -Wall -Wextra -Werror -Iinclude -Isrc $< -o $@
+
+$(B)/mpenums_packed.inc: $(B)/pack_mpenums
+	$< > $@.tmp && mv $@.tmp $@
+
+$(B)/swiftvalue/Tables.o: $(B)/mpenums_packed.inc
+$(B)/swiftvalue/Tables.o: CFLAGS += -I$(B)
+
 $(B)/swiftvalue/%.o: CFLAGS += -DHAO_SWIFT_VALUE_RUNTIME
 
 # Optional local extensions: a makefile fragment named by HAO_EXTRA_MK (unset by default).

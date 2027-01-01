@@ -883,8 +883,11 @@ static void node_eval(const builder *b, const void *type, gnode *n)
     empty_plan empty;
     bool converts = (b->existentials ? discover_witness_plan(type,&empty) : discover_empty_plan(type,&empty)) &&
                     empty.consumed == 2;
-    converts |= kind == 0x202 && translated_nil_type(type);   /* a spare-bit enum XI that differs (Data?) */
-    converts &= !xi_native_owned(type);                        /* nils only native witnesses write */
+    /* Only a possible conversion needs the XI owner. For an Optional
+     * whose nil is written exclusively by native witnesses, stop before
+     * reflecting its payload to find a spare-bit enum (e.g. Data?). */
+    if (converts || kind == 0x202)
+        converts = !xi_native_owned(type) && (converts || translated_nil_type(type));
     if (converts) n->flags |= NODE_CONVERTS;
     walk_fact fact;
     if (converts && walk_fact_of(type,&fact) &&
@@ -2748,6 +2751,22 @@ bool hao_swift_witness_native(hao_thread *t, uint64_t pc)
              * value's own witnesses touch. */
             pass_note(type,HAO_SV_PASS_OWNED);
             return false;
+        }
+        /* SwiftUI builds a tree of values, then repeatedly initializes
+         * and destroys each one. These three slots have only one live
+         * input. After validating the table and the type above, check
+         * the current tags before entering the large conversion frame. No
+         * assignment (two live inputs), projection or tag construction. */
+        if ((slot == 1 || slot == 2 || slot == 4) && !hao_opt.bridge_check &&
+            witness_tags(type,(const void *)(uintptr_t)c->x[slot != 1])) {
+            typedef void SWIFT destroy_fn(void *, const void *);
+            typedef void *SWIFT init_fn(void *, void *, const void *);
+            void *dest = (void *)(uintptr_t)c->x[0];
+            if (slot == 1) ((destroy_fn *)(uintptr_t)pc)(dest,type);
+            else c->x[0] = (uintptr_t)((init_fn *)(uintptr_t)pc)(dest,(void *)(uintptr_t)c->x[1],type);
+            ++t->native_calls;
+            c->pc = c->x[30];
+            return true;
         }
         return call_native_witness(t,pc,slot,type,walked);
     }

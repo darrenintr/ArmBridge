@@ -27,6 +27,9 @@ Tests/ObjCMessages.sh
 Tests/JITCore.sh
 clang -arch x86_64 -O2 -Wall -Wextra -Werror Tests/FunctionStarts.c -o "$scratch/function-starts"
 "$scratch/function-starts"
+clang -IRuntime/include -IRuntime/src -arch x86_64 -O2 -Wall -Wextra -Werror -Lbuild/bin -lhao \
+    -Wl,-rpath,"$PWD/build/bin" Tests/SwiftMPEnum.c -o "$scratch/enum-records"
+"$scratch/enum-records"
 clang -IRuntime/include -arch x86_64 -O2 -Wall -Wextra -Werror -Lbuild/bin -lhao -lobjc \
     -Wl,-rpath,"$PWD/build/bin" Tests/CallbackMasks.c -o "$scratch/callback-masks"
 echo 'void testLabelLeaf(void) {}' | clang -arch x86_64 -dynamiclib -x c - -o "$scratch/leaf.dylib"
@@ -34,6 +37,10 @@ echo 'extern void testLabelLeaf(void); void (*use)(void) = testLabelLeaf;' | \
     clang -arch x86_64 -dynamiclib -x c - -x none "$scratch/leaf.dylib" \
         -Wl,-alias,_testLabelLeaf,_NSGetSizeAndAlignment -o "$scratch/alias.dylib"
 "$scratch/callback-masks" "$scratch/leaf.dylib" "$scratch/alias.dylib"
+xcrun swiftc -target x86_64-apple-macos26.0 -O -warnings-as-errors -Xcc -IRuntime/include \
+    -Xcc -DHAO_SWIFT_VALUE_RUNTIME -import-objc-header Runtime/src/swiftvalue/Recipe.h \
+    -Lbuild/bin -lhao -Xlinker -rpath -Xlinker "$PWD/build/bin" Tests/SwiftValueTags.swift -o "$scratch/value-tags"
+"$scratch/value-tags"
 Tests/AOT.sh
 Tests/XPC.sh
 Tests/Formats.sh

@@ -8,6 +8,7 @@
 #define collect_empty_patches_detail hao_sv_collect_empty_patches_detail
 #define collect_survey_patches hao_sv_collect_survey_patches
 #define discover_witness_plan hao_sv_discover_witness_plan
+#define witness_tags hao_sv_witness_tags
 #define collect_witness_patches hao_sv_collect_witness_patches
 #define collect_value_patches hao_sv_collect_value_patches
 #define collect_partial_patches hao_sv_collect_partial_patches
@@ -18,6 +19,7 @@
 #define discover_enum_case hao_sv_discover_enum_case
 #define discover_fixed_enum_case hao_sv_discover_fixed_enum_case
 #define common_leaf_value hao_sv_common_leaf_value
+#define common_string_reference_layout hao_sv_common_string_reference_layout
 #define resolve_type_name hao_sv_resolve_type_name
 #define resolve_names_fork_child hao_sv_resolve_names_fork_child
 #define common_c_record hao_sv_common_c_record
