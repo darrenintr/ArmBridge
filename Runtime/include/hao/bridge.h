@@ -111,6 +111,7 @@ enum {
 };
 
 #define HAO_BR_SCAN_ALL 0xffffu       /* argmask: x0-x7 (bits 0-7), stack slots 0-7 (bits 8-15) */
+#define HAO_RAW_SWIFT_WORD 3          /* exact register-only swiftcc entry, single integer result */
 #define HAO_RAW_UNARY 2               /* raw form for verified unary Swift ARC entries */
 #define HAO_RAW_UNARY_BIT 0x10000u    /* above the low 16 callback mask bits (hao_eh_guard_raw) */
 

@@ -1140,7 +1140,9 @@ static inline __attribute__((always_inline)) int native_from_code(hao_cpu *c, ui
     c->host_scratch[HAO_SCRATCH_IN_GUEST] = 0;
     if (x1) c->x[1] = x1;
     c->pc = target;
-    bool raw = plan && plan->raw && plan->cls == HAO_BR_EXACT && !plan->swiftfn && !plan->redirect &&
+    bool raw = plan && plan->raw && plan->cls == HAO_BR_EXACT && !plan->redirect &&
+               (!plan->swiftfn || (plan->raw == HAO_RAW_SWIFT_WORD && !plan->argmask &&
+                                   plan->flags == HAO_PLAN_MASKED && !plan->swiftcall && !plan->swift_enum)) &&
                !t->swift_values && !__builtin_expect(hao_bridge_counting, 0) && hao_verbose <= 2 &&
                !__builtin_expect(hao_opt.metadata_count, 0);
     long landed;

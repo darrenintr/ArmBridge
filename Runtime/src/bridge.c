@@ -1191,9 +1191,17 @@ static bool clock_leaf(uint64_t address, const char *symbol)
 /* Fixed synchronous Swift entries with no guest stack arguments. The
  * regular Swift bridge still supplies indirect results, FP registers and
  * swiftself. Keep x0 for indirect Text/root values and NSString. */
-static int swift_register_mask(uint64_t address, const char *symbol)
+static int swift_register_mask(uint64_t address, const char *symbol, bool *word)
 {
-    if (!strcmp(symbol, "_$s7SwiftUI14ScrollGeometryV13contentOffsetSo7CGPointVvg") ||
+    /* The lowered calls on both targets have only integer/pointer
+     * arguments and one integer/pointer result. In particular Alignment
+     * itself returns two words, and Font.Weight uses FP registers. */
+    bool getter = !strcmp(symbol, "_$s7SwiftUI19HorizontalAlignmentV6centerACvgZ") ||
+                  !strcmp(symbol, "_$s7SwiftUI17VerticalAlignmentV6centerACvgZ") ||
+                  !strcmp(symbol, "_$s7SwiftUI17VerticalAlignmentV6bottomACvgZ") ||
+                  !strcmp(symbol, "_$s7SwiftUI19HorizontalAlignmentV7leadingACvgZ") ||
+                  !strcmp(symbol, "_$s7SwiftUI5ColorV4blueACvgZ");
+    if (getter || !strcmp(symbol, "_$s7SwiftUI14ScrollGeometryV13contentOffsetSo7CGPointVvg") ||
         !strcmp(symbol, "_$s7SwiftUI17EnvironmentValuesV9lineLimitSiSgvg") ||
         !strcmp(symbol, "_$s7SwiftUI17EnvironmentValuesV9lineLimitSiSgvs") ||
         !strcmp(symbol, "_$s7SwiftUI4FontV6system4size6weight6designAC12CoreGraphics7CGFloatV_AC6WeightVSgAC6DesignOSgtFZ") ||
@@ -1201,17 +1209,13 @@ static int swift_register_mask(uint64_t address, const char *symbol)
         !strcmp(symbol, "_$s7SwiftUI10EdgeInsetsV4_allAC12CoreGraphics7CGFloatV_tcfC") ||
         !strcmp(symbol, "_$s7SwiftUI4TextV4fontyAcA4FontVSgF") ||
         !strcmp(symbol, "_$s7SwiftUI4TextVyACxcSyRzlufC") ||
-        !strcmp(symbol, "_$s7SwiftUI19HorizontalAlignmentV6centerACvgZ") ||
-        !strcmp(symbol, "_$s7SwiftUI17VerticalAlignmentV6centerACvgZ") ||
-        !strcmp(symbol, "_$s7SwiftUI17VerticalAlignmentV6bottomACvgZ") ||
-        !strcmp(symbol, "_$s7SwiftUI19HorizontalAlignmentV7leadingACvgZ") ||
         !strcmp(symbol, "_$s7SwiftUI9AlignmentV7leadingACvgZ") ||
         !strcmp(symbol, "_$s7SwiftUI9AlignmentV6centerACvgZ") ||
-        !strcmp(symbol, "_$s7SwiftUI5ColorV4blueACvgZ") ||
         !strcmp(symbol, "_$s7SwiftUI4FontV6WeightV8semiboldAEvgZ") ||
         !strcmp(symbol, "_$s7SwiftUI4EdgeO3SetV10horizontalAEvgZ")) {
         if (!resolved_system_entry(address, symbol, "/System/Library/Frameworks/SwiftUICore.framework/Versions/A/SwiftUICore") &&
             !resolved_system_entry(address, symbol, "/System/Library/Frameworks/SwiftUI.framework/Versions/A/SwiftUI")) return -1;
+        *word = getter;
         return !strcmp(symbol, "_$s7SwiftUI4TextVyACxcSyRzlufC") ? 1 : 0;
     }
     if (!strcmp(symbol, "_$s7SwiftUI13NSHostingViewC04rootD0xvsTj") ||
@@ -1246,14 +1250,19 @@ static int swift_register_mask(uint64_t address, const char *symbol)
         !strcmp(symbol, "_$sSS9UTF16ViewV5countSivg") ||
         !strcmp(symbol, "_$sSS9UTF16ViewV5index_8offsetBySS5IndexVAF_SitF") ||
         !strcmp(symbol, "_$sSS9UTF16ViewV16_nativeGetOffset3forSiSS5IndexV_tF") ||
-        !strcmp(symbol, "_$sSS8IteratorV4nextSJSgyF") ||
-        !strcmp(symbol, "_$sSSySJSS5IndexVcig") ||
-        !strcmp(symbol, "_$sSS5countSivg") ||
-        !strcmp(symbol, "_$sSS6appendyySSF"))
+        !strcmp(symbol, "_$sSS5index5afterSS5IndexVAD_tF") ||
+        !strcmp(symbol, "_$sSS5index_8offsetBySS5IndexVAD_SitF") ||
+        !strcmp(symbol, "_$sSS5countSivg")) {
+        *word = true;
         library = "/usr/lib/swift/libswiftCore.dylib";
-    else if (!strcmp(symbol, "_$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF"))
+    } else if (!strcmp(symbol, "_$sSS8IteratorV4nextSJSgyF") ||
+               !strcmp(symbol, "_$sSSySJSS5IndexVcig") ||
+               !strcmp(symbol, "_$sSS6appendyySSF"))
+        library = "/usr/lib/swift/libswiftCore.dylib";
+    else if (!strcmp(symbol, "_$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF")) {
+        *word = true;
         library = "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation";
-    else if (!strcmp(symbol, "_$sSS10FoundationE36_unconditionallyBridgeFromObjectiveCySSSo8NSStringCSgFZ")) {
+    } else if (!strcmp(symbol, "_$sSS10FoundationE36_unconditionallyBridgeFromObjectiveCySSSo8NSStringCSgFZ")) {
         library = "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation";
         mask = 1;
     } else return -1;
@@ -1447,10 +1456,16 @@ static void make_plan(hao_plan *p, uint64_t native, const char *gname, const hao
     }
     if (!r && p->cls == HAO_BR_UNKNOWN && p->kind == HAO_KIND_SITEPACK &&
         !(p->flags & (HAO_PLAN_SWIFTASYNC | HAO_PLAN_ASYNCARG))) {
-        int mask = swift_register_mask(native, gname);
+        bool word = false;
+        int mask = swift_register_mask(native, gname, &word);
         if (mask >= 0) {
             p->kind = 0;
             p->register_args = 1;
+            if (word && !mask && !p->swiftcall && !p->swift_enum && !p->flags && p->swiftfn && !p->redirect) {
+                p->cls = HAO_BR_EXACT;
+                p->src = HAO_BRS_SIGDB;
+                p->raw = HAO_RAW_SWIFT_WORD;
+            }
         } else mask = hao_swift_static_getter(gname) ? 0 : runtime_callback_mask(native, gname);
         if (mask >= 0) {
             p->flags |= HAO_PLAN_MASKED;

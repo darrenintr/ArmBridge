@@ -38,12 +38,18 @@ static const hao_plan *check(const char *name, void *address, uint16_t wanted, u
     const hao_plan *p = hao_bridge_lookup(pc);
     unsigned actual = p && (p->flags & HAO_PLAN_MASKED) ? p->argmask : HAO_BR_SCAN_ALL;
     if (!p || actual != wanted || p->raw != direct || p->cls == HAO_BR_REFUSED ||
-        (direct && (p->cls != HAO_BR_EXACT || p->redirect || p->swiftfn))) {
+        (direct && (p->cls != HAO_BR_EXACT || p->redirect || p->swiftfn != (direct == HAO_RAW_SWIFT_WORD)))) {
         fprintf(stderr,"%s mask=%#x expected=%#x direct=%d expected=%u\n",
                 name,actual,wanted,p ? p->raw : -1,direct);
         exit(1);
     }
     return p;
+}
+
+static void check_word(const char *name, void *image)
+{
+    const hao_plan *p = check(name, dlsym(image, name + 1), 0, HAO_RAW_SWIFT_WORD);
+    if (!p->register_args || p->kind || p->swiftcall || p->swift_enum) exit(1);
 }
 
 static void check_register_args(const char *name, void *image, unsigned mask)
@@ -137,17 +143,19 @@ int main(int argc, char **argv)
     check_register_args("_$ss23CustomStringConvertibleP11descriptionSSvgTj", swift, 0);
     const char *index = "_$sSS8UTF8ViewV13_foreignIndex5afterSS0D0VAF_tF";
     if (check(index, utf8_lookalike, HAO_BR_SCAN_ALL, false)->kind != HAO_KIND_SITEPACK) return 15;
-    check_register_args(index, swift, 0);
-    check_register_args("_$sSS8UTF8ViewV17_foreignSubscript8positions5UInt8VSS5IndexV_tF", swift, 0);
-    check_register_args("_$sSS8UTF8ViewV13_foreignIndex_8offsetBySS0D0VAF_SitF", swift, 0);
-    check_register_args("_$sSS8UTF8ViewV13_foreignCountSiyF", swift, 0);
-    check_register_args("_$sSS9UTF16ViewV13_foreignCountSiyF", swift, 0);
-    check_register_args("_$sSS9UTF16ViewV5countSivg", swift, 0);
-    check_register_args("_$sSS9UTF16ViewV5index_8offsetBySS5IndexVAF_SitF", swift, 0);
-    check_register_args("_$sSS9UTF16ViewV16_nativeGetOffset3forSiSS5IndexV_tF", swift, 0);
+    check_word(index, swift);
+    check_word("_$sSS8UTF8ViewV17_foreignSubscript8positions5UInt8VSS5IndexV_tF", swift);
+    check_word("_$sSS8UTF8ViewV13_foreignIndex_8offsetBySS0D0VAF_SitF", swift);
+    check_word("_$sSS8UTF8ViewV13_foreignCountSiyF", swift);
+    check_word("_$sSS9UTF16ViewV13_foreignCountSiyF", swift);
+    check_word("_$sSS9UTF16ViewV5countSivg", swift);
+    check_word("_$sSS9UTF16ViewV5index_8offsetBySS5IndexVAF_SitF", swift);
+    check_word("_$sSS9UTF16ViewV16_nativeGetOffset3forSiSS5IndexV_tF", swift);
+    check_word("_$sSS5index5afterSS5IndexVAD_tF", swift);
+    check_word("_$sSS5index_8offsetBySS5IndexVAD_SitF", swift);
     check_register_args("_$sSS8IteratorV4nextSJSgyF", swift, 0);
     check_register_args("_$sSSySJSS5IndexVcig", swift, 0);
-    check_register_args("_$sSS5countSivg", swift, 0);
+    check_word("_$sSS5countSivg", swift);
     check(hash, dlsym(swift, "$ss6HasherV9_finalizeSiyF"), HAO_BR_SCAN_ALL, false);
     const char *object = "_$ss018_bridgeAnyObjectToB0yypyXlSgF";
     check(object, dlsym(swift, object + 1), 1, false);
@@ -163,7 +171,7 @@ int main(int argc, char **argv)
     check_register_args(string, foundation, 1);
     const char *toObject = "_$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF";
     check(toObject, bridge_lookalike, HAO_BR_SCAN_ALL, false);
-    check_register_args(toObject, foundation, 0);
+    check_word(toObject, foundation);
 
     /* A stale proof, another specialization, or a later bind must fall
      * back without dereferencing a stale address. */
@@ -216,6 +224,13 @@ int main(int argc, char **argv)
     if (!dlopen("/System/Library/Frameworks/SwiftUI.framework/SwiftUI", RTLD_NOW | RTLD_GLOBAL)) return 11;
     hao_bridge_init();
     if (argc == 3) check_reexport(argv[1], argv[2]);
+    check_word("_$s7SwiftUI19HorizontalAlignmentV6centerACvgZ", RTLD_DEFAULT);
+    check_word("_$s7SwiftUI17VerticalAlignmentV6centerACvgZ", RTLD_DEFAULT);
+    check_word("_$s7SwiftUI17VerticalAlignmentV6bottomACvgZ", RTLD_DEFAULT);
+    check_word("_$s7SwiftUI19HorizontalAlignmentV7leadingACvgZ", RTLD_DEFAULT);
+    check_word("_$s7SwiftUI5ColorV4blueACvgZ", RTLD_DEFAULT);
+    check_register_args("_$s7SwiftUI9AlignmentV6centerACvgZ", RTLD_DEFAULT, 0);
+    check_register_args("_$s7SwiftUI4FontV6WeightV8semiboldAEvgZ", RTLD_DEFAULT, 0);
     const char *font = "_$s7SwiftUI4TextV4fontyAcA4FontVSgF";
     const char *text = "_$s7SwiftUI4TextVyACxcSyRzlufC";
     check(font, font_lookalike, HAO_BR_SCAN_ALL, false);
