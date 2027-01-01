@@ -32,7 +32,6 @@
 #include "hao/a64_imm.h"
 #include "hao/code.h"
 #include <string.h>
-#include <mach/mach_time.h>
 
 typedef unsigned __int128 u128;
 typedef __int128 s128;

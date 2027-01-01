@@ -23,9 +23,17 @@ Tests/SwiftTag.sh
 Tests/SwiftRegisterArgs.sh
 Tests/ObservedValues.sh
 Tests/ReturnCache.sh
+Tests/ObjCMessages.sh
+Tests/JITCore.sh
+clang -arch x86_64 -O2 -Wall -Wextra -Werror Tests/FunctionStarts.c -o "$scratch/function-starts"
+"$scratch/function-starts"
 clang -IRuntime/include -arch x86_64 -O2 -Wall -Wextra -Werror -Lbuild/bin -lhao -lobjc \
     -Wl,-rpath,"$PWD/build/bin" Tests/CallbackMasks.c -o "$scratch/callback-masks"
-"$scratch/callback-masks"
+echo 'void testLabelLeaf(void) {}' | clang -arch x86_64 -dynamiclib -x c - -o "$scratch/leaf.dylib"
+echo 'extern void testLabelLeaf(void); void (*use)(void) = testLabelLeaf;' | \
+    clang -arch x86_64 -dynamiclib -x c - -x none "$scratch/leaf.dylib" \
+        -Wl,-alias,_testLabelLeaf,_NSGetSizeAndAlignment -o "$scratch/alias.dylib"
+"$scratch/callback-masks" "$scratch/leaf.dylib" "$scratch/alias.dylib"
 Tests/AOT.sh
 Tests/XPC.sh
 Tests/Formats.sh

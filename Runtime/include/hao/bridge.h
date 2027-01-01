@@ -159,7 +159,7 @@ typedef struct hao_plan {
                                        * of enumabi_gen.inc, bridge.c enum_fn_regs): bits 0-7
                                        * arguments x0-x7, HAO_SWIFT_ENUM_RESULT the result */
     uint8_t probes;                   /* HAO_PLAN_PROBE: calls that looked for an ObjC type */
-    uint8_t raw;                      /* verified C memory, lock, ARC or Swift runtime entry: integer arguments
+    uint8_t raw;                      /* verified C memory, clock, lock, ARC or Swift runtime entry: integer arguments
                                        * in x0-x5 and result in x0, object pointers only in x0/x1.
                                        * A nonzero argmask still requires the full masked block preparation;
                                        * translated code calls it directly
@@ -168,6 +168,7 @@ typedef struct hao_plan {
                                        * Swift function value); kept by every later plan of the address */
     uint8_t witness_slot;              /* ValueWitness.def slot 0..5, valid only with witness_descriptor */
     uint8_t witness_kind;              /* nominal struct (0) or enum (1) */
+    uint8_t register_args;             /* verified Swift entry with no stack arguments beyond x0-x7 */
     uint64_t witness_descriptor;      /* shared-cache type descriptor, never a borrowed metadata pointer */
     uint64_t sel;                     /* HAO_BRS_OBJCIMP: the selector the method was found by */
     uint64_t bsig;                    /* HAO_BRS_BLOCKSIG: the typing block's signature string when it lies in
@@ -388,6 +389,7 @@ int hao_cxx_bool_types(const char *name, size_t off[HAO_CXX_BOOL_MAX]);
 /* blocks.c: the argument scan. hao_thunk_native_args_mask scans the slots
  * mask names (HAO_BR_SCAN_ALL: hao_thunk_native_args); hao_args_code_slots
  * reports, changing nothing, which slots the full scan would act on. */
+void hao_thunk_raw_args(struct hao_thread *t, unsigned mask);   /* verified raw C entries only */
 void hao_thunk_native_args_mask(struct hao_thread *t, unsigned mask, bool swiftcc);   /* swiftcc: a Swift callee */
 void hao_thunk_native_stack_swift(struct hao_thread *t, const uint16_t *off, int n, unsigned mask);   /* a Swift callee's stack words */
 unsigned hao_args_code_slots(struct hao_thread *t);

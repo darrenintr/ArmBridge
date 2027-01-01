@@ -504,8 +504,7 @@ _hao_eh_guard_raw:
     testl %r8d, %r8d
     jz    Lraw_plain
     movl  %r8d, %esi            /* callback mask; ARC may receive a guest block */
-    xorl  %edx, %edx            /* C ABI */
-    callq _hao_thunk_native_args_mask
+    callq _hao_thunk_raw_args
     jmp   Lraw_prepared
 Lraw_plain:
     callq _hao_swift_objects_raw_args

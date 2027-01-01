@@ -2404,7 +2404,7 @@ void *hao_swift_borrow_to_native(const void *type, const void *value)
  * or destroys it on failure consumes them as it would the original's, and
  * its storage is freed after. */
 /* Every native call asks this, so the answer is kept: the address once
- * found, and otherwise the native-call generation (hao_ncache_gen) of the
+ * found, and otherwise the binding generation (hao_binding_gen) of the
  * last lookup that found nothing. Swift may be loaded by a later dlopen;
  * the guest's first call of swift_dynamicCast then binds a new plan, which
  * moves the generation (bridge.c tab_put) before this runs for it, so a
@@ -2417,7 +2417,7 @@ bool hao_swift_dyncast_before(hao_cpu *c, uint64_t native, hao_dyncast_call *k)
     if (!native || hao_opt.no_swift_values) return false;
     uint64_t f = __atomic_load_n(&dyncast_fn, __ATOMIC_RELAXED);
     if (!f) {
-        uint64_t gen = __atomic_load_n(&hao_ncache_gen, __ATOMIC_ACQUIRE);
+        uint64_t gen = __atomic_load_n(&hao_binding_gen, __ATOMIC_ACQUIRE);
         if (gen == __atomic_load_n(&dyncast_miss_gen, __ATOMIC_RELAXED)) return false;
         hao_thread *t = hao_current_peek();
         bool nested = t && t->dlsym_depth;

@@ -18,7 +18,7 @@ uint8_t *const *hao_trap_base_slot(void) { return &no_traps; }
 int hao_verbose;
 void hao_callback_entry(void) {}
 int hao_native_from_code(hao_cpu *c) { (void)c; return 1; }   /* no native calls: always leave */
-int hao_native_fused(hao_cpu *c) { (void)c; return 2; }        /* nor fused ones: the probe stub's path */
+int hao_native_fused(hao_cpu *c, uint64_t pc) { (void)c; (void)pc; return 2; }        /* nor fused ones: the probe stub's path */
 int hao_use_jit = 1;
 int hao_env_tier(void) { return 0; }
 void hao_opts_init(const char *flags) { (void)flags; }

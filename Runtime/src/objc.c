@@ -1676,7 +1676,7 @@ static void msgsend_fnret(hao_cpu *c)
 /* -[NSInvocation setArgument:atIndex:] copies the argument's bytes into the invocation, which native
  * code invokes later (-invoke, NSTimer, -performSelectorOnMainThread:...): a guest function stored
  * for an argument the invocation's signature types '^?' is stored as its native entry point, from a
- * copy in *buf, as objc_msgSend passes one (trap_msgsend). */
+ * copy in *buf, as objc_msgSend passes one (hao_objc_msgsend_trap). */
 static SEL sel_setarg, sel_methsig, sel_argtype, sel_nargs, sel_fts, sel_msfs, sel_rettype;
 static SEL sel_vwb, sel_vwt, sel_iwb, sel_gv, sel_gvs, sel_objctype;   /* NSValue's by-type messages (msgsend_ld_value) */
 static IMP imp_root_fts;
@@ -1871,7 +1871,7 @@ typedef struct msg_record {
     const void *sig;            /* its parse (abi.c hao_sig_interned) */
     uint32_t checked;           /* the epoch (low 32 bits) types was last found current at (atomic; 0: never) */
     uint16_t codeslots;
-    uint8_t va_list_arg, va_g, va_f;
+    uint8_t va_list_arg, va_g, va_f, gprs;
     bool simple, fnret, memret, varsniff, enum_candidate;
     bool va_candidate;          /* the selector can have a variadic recipe: va_plan decides at each message */
 } msg_record;
@@ -1992,6 +1992,7 @@ static void msg_rec_make(msg_record *r, hao_thread *t, id recv, Class cls, SEL s
     unsigned codeslots;
     hao_sig_msgsend_facts(r->sig, &r->simple, &codeslots, &r->fnret, &r->memret);
     r->codeslots = (uint16_t)codeslots;   /* hsig keeps 16 slots */
+    r->gprs = (uint8_t)hao_sig_msgsend_gprs(r->sig, sel ? sel_getName(sel) : NULL);
     r->va_list_arg = (uint8_t)va_list_arg(r->enc);
     if (imp == _objc_msgForward && r->memret) imp = (IMP)_objc_msgForward_stret;   /* the IMP msgsend calls */
     *fresh = false;
@@ -2155,7 +2156,10 @@ static int msgsend(hao_thread *t, uint64_t kind)
         types = method_types(cls, sel);
         if (keep) r = msg_rec_find((uintptr_t)cls, (uintptr_t)sel, (uintptr_t)imp, types, ep);
     }
-    hao_thunk_native_blocks(t);                 /* guest blocks passed as arguments */
+    /* Preserve first-send ordering and the full scan on forwarding,
+     * record misses and signal-handler lookups (possibly stale types).
+     * Unnamed Apple arm64 varargs are passed on the stack. */
+    hao_thunk_native_blocks_gprs(t, r && !t->sig_depth ? r->gprs : 8);
     /* argument conversions by class and selector, once for every native path below (a variadic
      * one too: -[NSUnarchiver decodeValuesOfObjCTypes:]) */
     unsigned enum_result = !r || r->enum_candidate ? hao_objc_enum_args(c, 0, false) : 0;
@@ -2249,7 +2253,7 @@ static int msgsend(hao_thread *t, uint64_t kind)
 uint64_t hao_objc_msgs[3], hao_objc_msgs_timed[3], hao_objc_msgs_ticks[3];
 static uint64_t msgs_seq;
 
-static void trap_msgsend(hao_thread *t, uint64_t kind)
+void hao_objc_msgsend_trap(hao_thread *t, uint64_t kind)
 {
     if (__builtin_expect(!hao_opt.bridge_stats, 1)) {
         (void)msgsend(t, kind);
@@ -2395,7 +2399,7 @@ bool hao_objc_interpose_imp(const char *name, uint64_t *addr)
 
 /* objc_retain_xN / objc_release_xN: src/regvar.c */
 
-/* trap_msgsend's kinds: 0 objc_msgSend, 1 objc_msgSendSuper2, 2 objc_msgSendSuper */
+/* hao_objc_msgsend_trap's kinds: 0 objc_msgSend, 1 objc_msgSendSuper2, 2 objc_msgSendSuper */
 static const char *const msgsend_names[] = {"_objc_msgSend", "_objc_msgSendSuper2", "_objc_msgSendSuper"};
 static hao_name_index msgsend_ix = HAO_NAME_INDEX(msgsend_names, NULL);
 
@@ -2411,7 +2415,7 @@ bool hao_objc_interpose(const char *name, uint64_t *addr)
     long k = hao_name_find(&msgsend_ix, name);
     if (k < 0) return false;
     if (!sel_setarg) msgsend_init();
-    *addr = hao_trap_address(name, trap_msgsend, (uint64_t)k);
+    *addr = hao_trap_address(name, hao_objc_msgsend_trap, (uint64_t)k);
     return true;
 }
 
@@ -2424,7 +2428,7 @@ bool hao_objc_interpose(const char *name, uint64_t *addr)
  * call names its method itself: x0 is the receiver and x1 the selector. The
  * method is the one, at or above the receiver's class, that has this IMP for
  * that selector, and its encoding is the native runtime's, which
- * trap_msgsend marshals the same method by. Method lists are read with
+ * hao_objc_msgsend_trap marshals the same method by. Method lists are read with
  * class_copyMethodList (no +resolveInstanceMethod:, no +initialize); every
  * read of a register's target is guarded, since the call need not be a
  * method call at all; an IMP that does not match is no answer. */
@@ -2862,7 +2866,7 @@ static const char *imp_types_find(Class cls, uint64_t sel, uint64_t imp)
 
 /* A native variadic method's IMP called bare (-[OSLogTermDumper format:]
  * from -methodForSelector:): its encoding lists only the fixed arguments, so
- * it is bridged as trap_msgsend bridges the same method, from its va_start
+ * it is bridged as hao_objc_msgsend_trap bridges the same method, from its va_start
  * prologue and the selector's format (msgsend_varsniff), whether or not
  * dladdr names the IMP. */
 static void trap_bare_variadic(hao_thread *t, uint64_t imp)

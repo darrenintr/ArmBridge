@@ -2940,16 +2940,33 @@ static int sitepack_call(uint64_t call, uint64_t native)
 /* native -> 1 | shown << 1 | nslots << 8, then the slots' widths (HAO_X86_MAX_SLOTS bytes) */
 static hao_gmap callee_slots = HAO_GMAP_INIT(2 + (HAO_X86_MAX_SLOTS + 7) / 8, 1, 4, 14);
 
+#include "function_starts.inc"
+
+/* Only cache system images that cannot be unloaded or replaced. A fixed
+ * pool bounds the space and needs no allocation or lock on a callback.
+ * A full pool or a small image uses the same decoder without checkpoints. */
+static start_index *system_starts(const struct mach_header_64 *image, uint32_t bytes)
+{
+    static struct { const struct mach_header_64 *image; start_index index; } pool[32];
+    if (bytes < 4096 || !(image->flags & MH_DYLIB_IN_CACHE) || !hao_native_static_addr((uintptr_t)image)) return NULL;
+    for (unsigned i = 0; i < sizeof pool / sizeof *pool; ++i) {
+        const struct mach_header_64 *owner = __atomic_load_n(&pool[i].image, __ATOMIC_ACQUIRE);
+        if (!owner && __atomic_compare_exchange_n(&pool[i].image, &owner, image, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return &pool[i].index;
+        if (owner == image) return &pool[i].index;
+    }
+    return NULL;
+}
+
 /* The length of the x86_64 function at FN, up to the next entry of its image's LC_FUNCTION_STARTS
  * (FN must be one) inside its executable __TEXT, and its LC_DATA_IN_CODE ranges as offsets from FN;
  * 0 when they are not known. */
 static size_t native_code(uint64_t fn, uint32_t skip[2 * SITEPACK_SKIPS], int *nskip)
 {
-    Dl_info d;
     *nskip = 0;
-    if (!fn || !dladdr((const void *)(uintptr_t)fn, &d) || !d.dli_fbase) return 0;
-    const struct mach_header_64 *mh = d.dli_fbase;
-    if (mh->magic != MH_MAGIC_64 || mh->cputype != CPU_TYPE_X86_64) return 0;
+    if (!fn) return 0;
+    const struct mach_header_64 *mh = (const void *)dyld_image_header_containing_address((const void *)(uintptr_t)fn);
+    if (!mh || mh->magic != MH_MAGIC_64 || mh->cputype != CPU_TYPE_X86_64) return 0;
     const uint8_t *lc = (const uint8_t *)(mh + 1);
     const struct segment_command_64 *text = NULL, *le = NULL;
     const struct linkedit_data_command *fs = NULL, *dic = NULL;
@@ -2967,25 +2984,10 @@ static size_t native_code(uint64_t fn, uint32_t skip[2 * SITEPACK_SKIPS], int *n
     if (fn < lo || fn >= hi) return 0;
     /* linkedit data by file offset, in the shared cache as in a file */
     const uint8_t *base = (const uint8_t *)mh + (le->vmaddr - text->vmaddr) - le->fileoff;
-    const uint8_t *p = base + fs->dataoff, *e = p + fs->datasize;
-    uint64_t a = lo, end = 0;
-    bool found = false;
-    while (p < e && !end) {
-        uint64_t v = 0;
-        unsigned sh = 0;
-        uint8_t b;
-        do {
-            if (p >= e || sh > 56) return 0;
-            b = *p++;
-            v |= (uint64_t)(b & 0x7f) << sh;
-            sh += 7;
-        } while (b & 0x80);
-        if (!v) break;
-        a += v;
-        if (a == fn) found = true;
-        else if (a > fn) end = a;
-    }
-    if (!found || !end || end > hi || end - fn > SITEPACK_CODE_MAX) return 0;
+    uint64_t next = function_successor(base + fs->dataoff, fs->datasize, fn - lo, text->vmsize,
+                                       system_starts(mh, fs->datasize));
+    if (!next || next - (fn - lo) > SITEPACK_CODE_MAX) return 0;
+    uint64_t end = lo + next;
     if (dic) {
         const struct data_in_code_entry *x = (const void *)(base + dic->dataoff);
         for (uint32_t k = 0; k < dic->datasize / sizeof *x; k++) {

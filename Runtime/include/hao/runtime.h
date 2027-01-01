@@ -8,6 +8,10 @@
 #include "hao/gmap.h"
 #include <setjmp.h>
 
+/* libdyld. Image-only queries avoid dladdr's nearest-symbol search. */
+extern const struct mach_header *dyld_image_header_containing_address(const void *addr);
+extern const char *dyld_image_path_containing_address(const void *addr);
+
 /* Guest return sentinel: a guest `ret` to this address ends hao_run(). It is
  * a canonical 47-bit address, so a guest that strips its own return address
  * (XPACLRI, XPACI: a64_xpac) keeps it, as it keeps a real one natively; no
@@ -66,6 +70,11 @@ typedef struct hao_eh_rec {
 #define HAO_JIT_JC_VICTIMS 64
 #define HAO_JIT_JC_WORDS (3 * HAO_JIT_JC_SLOTS + HAO_JIT_JC_VICTIMS)
 #define HAO_NCACHE_SLOTS 256    /* a power of two */
+#define HAO_NCACHE_SETS 32      /* secondary sets, four entries each */
+typedef struct {
+    uint64_t pc, gen, target, x1;
+    const struct hao_plan *plan;
+} hao_native_entry;
 #define HAO_STEP_RING 16        /* a power of two */
 #define HAO_SWIFT_MADE_RING 64  /* a power of two */
 typedef struct hao_thread {
@@ -134,12 +143,16 @@ typedef struct hao_thread {
     uint64_t jit_jc[HAO_JIT_JC_WORDS];
     /* runtime.c: the thread's native-target cache (guest branch target -> native target, x1, plan),
      * an entry valid while hao_ncache_gen equals its gen; read and written only by this thread */
-    struct { uint64_t pc, gen, target, x1; const struct hao_plan *plan; } ncache[HAO_NCACHE_SLOTS];
+    hao_native_entry ncache[HAO_NCACHE_SLOTS];
+    hao_native_entry ncache_victim[HAO_NCACHE_SETS][4];
+    uint8_t ncache_next[HAO_NCACHE_SETS];
+    uint8_t ncache_used[HAO_NCACHE_SLOTS];   /* second chance on a conflict */
     /* ncache_owner: 0, or the segment depth (depth) of the cache store in progress on this thread, set and
      * cleared by single stores (a signal handler on top of it neither probes nor stores); ncache_wseq:
      * completed stores, so a probe a handler's store interrupted sees the change */
     int ncache_owner;
     uint32_t ncache_wseq;
+    uint64_t ncache_victim_hits;   /* --stats, reporting thread */
     /* runtime.c native_step: the last HAO_STEP_RING native calls and traps of this thread (target, lr,
      * x0), a ring the abort report prints (how guest code reached the failing call) */
     struct { uint64_t pc, lr, x0; } step_ring[HAO_STEP_RING];
@@ -250,6 +263,9 @@ void hao_run(hao_thread *t, const hao_cpu *outer);   /* outer: the caller's save
 uint64_t hao_call_guest(hao_thread *t, uint64_t fn, const uint64_t *args, int nargs);
 uint64_t hao_trap_address(const char *name, hao_trap_fn fn, uint64_t arg);
 bool hao_is_trap(uint64_t pc);
+void hao_objc_msgsend_trap(hao_thread *t, uint64_t kind);   /* objc.c: send or send-super */
+void hao_keypath_trap(hao_thread *t, uint64_t arg);
+void hao_chkstk_trap(hao_thread *t, uint64_t arg);
 /* metacount.c (HAO_METADATA_COUNT): the Swift metadata entry point PC is (-1: none), and one request's answer */
 int hao_metacount_entry(uint64_t pc);
 void hao_metacount_note(int entry, uint64_t result);
@@ -586,11 +602,12 @@ void hao_abort_entry(int sig, siginfo_t *info, void *uctx);
 
 /* jit.c */
 int hao_jit_run_block(hao_thread *t);   /* returns exit reason */
-hao_cpu *hao_jit_leaf_run(hao_thread *th, uint64_t pc, const uint64_t args[6]);   /* jit.c: NULL = not run */
+hao_cpu *hao_jit_leaf_run(hao_thread *th, uint64_t pc, const uint64_t args[6], uint64_t self, uint64_t result);
 bool hao_leaf_ok(uint64_t pc);
-void hao_swift_objects_leaf_result(hao_thread *t, uint64_t target, uint64_t x[4]);   /* swiftobjects.c */          /* leaf.c: guest code at PC is a leaf hao_jit_leaf_run may run */
+bool hao_leaf_projection(uint64_t pc);
+void hao_swift_objects_leaf_result(hao_thread *t, uint64_t target, uint64_t x[4], uint64_t indirect);
 int hao_native_from_code(hao_cpu *c);   /* runtime.c, for the probe stub (jit.c): 0 = the native call was made */
-int hao_native_fused(hao_cpu *c);       /* runtime.c, for the fused import-call stub (jit.c): 0 made, 1 leave, 2 not a known native target, 3 made, elsewhere */
+int hao_native_fused(hao_cpu *c, uint64_t pc);       /* runtime.c, for the fused call stub (jit.c): 0 made, 1 leave, 2 not a known native target, 3 made, elsewhere */
 void *hao_jit_translate(uint64_t pc);   /* host tests: translate, do not run; NULL: interpreted */
 /* The guest instruction a host pc inside translated code belongs to:
  * false if host_pc is not in a translated block. *flags_in_host: the guest
@@ -654,6 +671,7 @@ bool hao_wx_stub_follow(uint64_t pc, uint64_t *r10, uint64_t *r11, bool *xor10);
 /* blocks.c */
 void hao_thunk_native_args(hao_thread *t);
 void hao_thunk_native_blocks(hao_thread *t);
+void hao_thunk_native_blocks_gprs(hao_thread *t, unsigned gprs);
 void hao_thunk_native_code_slots(hao_thread *t, unsigned slots);   /* typed slots (hao_sig_msgsend_facts) */
 void hao_blocks_register_image(hao_image *img);
 bool hao_blocks_heal(uint64_t a0, uint64_t target);
@@ -848,6 +866,7 @@ bool hao_call_native_parsed(hao_cpu *c, uint64_t fn, const void *sig, const char
  * blocks, such fields of by-value aggregates; hao/bridge.h argmask bits), *fnret: a '^?' result,
  * *memret: x86_64 returns the result through a hidden pointer (the _stret ABI) */
 void hao_sig_msgsend_facts(const void *sig, bool *simple, unsigned *codeslots, bool *fnret, bool *memret);
+unsigned hao_sig_msgsend_gprs(const void *sig, const char *selector);
 uint64_t hao_guest_entry_for_exact_sig(uint64_t guest, const char *enc);
 uint64_t hao_guest_entry_for_sig(uint64_t guest, const char *enc);
 /* Explicit API callback contract: only supported unambiguous simple void
@@ -874,6 +893,7 @@ void hao_swift_object_prepare(uint64_t object);
 void hao_objc_prepare_generic_class(uint64_t metadata);
 void hao_swift_objects_args(hao_thread *t);
 void hao_swift_objects_raw_args(hao_thread *t);
+void hao_swift_object_raw_arg(hao_thread *t);
 /* a value of struct or tuple TYPE guest code made, lent to native Swift code: its closure fields get Swift entries */
 void hao_swift_value_closures(uint64_t type, uint64_t value);
 /* swiftcc.c: the Body a guest body witness returned in native memory (A: its x0-x5): its closures get Swift entries */

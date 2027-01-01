@@ -15,6 +15,7 @@
  */
 #include "hao/runtime.h"
 #include "hao/bridge.h"
+#include "hao/dlsym_once.h"
 #include "hao/defs.h"
 #include "hao/swiftvalue.h"
 #include "hao/vafmt.h"
@@ -139,9 +140,8 @@ static bool better(const hao_plan *p, const hao_plan *old)
            (p->cls == old->cls && p->swiftcall && !old->swiftcall);
 }
 
-/* under bridge_lock: insert or upgrade; returns the plan now in the table. Every change ends
- * the native-target caches' generation (hao/runtime.h hao_ncache_invalidate): a thread that
- * remembered the address's previous plan (or its absence) looks it up again. */
+/* Under bridge_lock. Only a replacement can change a cached call, as
+ * missing and unsettled plans are never admitted to the native cache. */
 static const hao_plan *tab_put(uint64_t a, const hao_plan *p)
 {
     hao_plan_table *t = hao_plan_tab;
@@ -178,7 +178,7 @@ static const hao_plan *tab_put(uint64_t a, const hao_plan *p)
     s->plan = p;
     __atomic_store_n(&s->key, a, __ATOMIC_RELEASE);
     t->used++;
-    hao_ncache_invalidate();
+    hao_binding_added();
     return p;
 }
 
@@ -483,11 +483,20 @@ bool hao_bridge_native_exports(const void *address, hao_native_export_visitor vi
 typedef const char *(*trie_name_fn)(const void *ctx, size_t i);
 typedef void (*trie_hit_fn)(void *ctx, size_t i, int kind, uint64_t off);
 
+/* Most edges in the export tries of newly loaded frameworks differ in
+ * their first byte. Match strncmp's unsigned order, including a shorter
+ * name's terminating NUL, without calling it on every binary-search step. */
+static inline int edge_compare(const char *name, const char *edge, size_t len)
+{
+    int c = (unsigned char)*name - (unsigned char)*edge;
+    return c || len == 1 ? c : strncmp(name + 1, edge + 1, len - 1);
+}
+
 static size_t name_bound(trie_name_fn nm, const void *ctx, size_t lo, size_t hi, size_t pl, const char *e, size_t el, bool upper)
 {
     while (lo < hi) {
         size_t m = lo + (hi - lo) / 2;
-        int c = strncmp(nm(ctx, m) + pl, e, el);
+        int c = edge_compare(nm(ctx, m) + pl, e, el);
         if (upper ? c <= 0 : c < 0) lo = m + 1; else hi = m;
     }
     return lo;
@@ -511,6 +520,8 @@ static void trie_walk_node(const trie_t *t, const uint8_t *node, trie_name_fn nm
     const uint8_t *c = q + term;
     if (c >= t->end) return;
     unsigned n = *c++;
+    if (!n) return;
+    const char *first = nm(nctx, lo) + pl, *last = nm(nctx, hi - 1) + pl;
     for (unsigned k = 0; k < n && c < t->end && lo < hi; k++) {
         const char *e = (const char *)c;
         size_t el = strnlen(e, (size_t)(t->end - c));
@@ -519,9 +530,13 @@ static void trie_walk_node(const trie_t *t, const uint8_t *node, trie_name_fn nm
         uint64_t child = trie_uleb(&c, t->end, &ok);
         if (!ok || child >= (uint64_t)(t->end - t->start)) return;
         if (!el) continue;
-        size_t a = name_bound(nm, nctx, lo, hi, pl, e, el, false);
-        if (a == hi || strncmp(nm(nctx, a) + pl, e, el)) continue;
-        size_t b = name_bound(nm, nctx, a, hi, pl, e, el, true);
+        int left = edge_compare(first, e, el);
+        if (left > 0) continue;
+        int right = edge_compare(last, e, el);
+        if (right < 0) continue;
+        size_t a = left ? name_bound(nm, nctx, lo + 1, hi, pl, e, el, false) : lo;
+        if (a == hi || (left && edge_compare(nm(nctx, a) + pl, e, el))) continue;
+        size_t b = right ? name_bound(nm, nctx, a + 1, hi, pl, e, el, true) : hi;
         trie_walk_node(t, t->start + child, nm, nctx, a, b, pl + el, hit, hctx, budget, depth + 1);
     }
 }
@@ -713,8 +728,6 @@ static const hao_if_rec *unit_rec_at(const native_lib *l, uint64_t off, const ch
  * (src/process_identity.c: execve, posix_spawn, getsectiondata, ...): guest
  * imports bind to the interposer, which has the original's type. */
 static const void *(*identity_original)(const void *);
-extern const struct mach_header *dyld_image_header_containing_address(const void *addr);   /* libdyld */
-extern const char *dyld_image_path_containing_address(const void *addr);
 static uint64_t typed_at(uint64_t native)
 {
     return identity_original ? (uint64_t)(uintptr_t)identity_original((const void *)(uintptr_t)native) : native;
@@ -872,8 +885,8 @@ static lbl_name *lbl_names;
 static size_t lbl_n, lbl_cap;
 static lbl_slot *lbl_tab;
 static uint32_t lbl_mask, lbl_used;
-static const struct mach_header_64 **lbl_seen;
-static uint32_t lbl_nseen, lbl_capseen, lbl_count;
+static hao_gmap lbl_seen = HAO_GMAP_INIT(2, 1, 8, 20);   /* image header -> seen, under labels_lock */
+static uint32_t lbl_count;
 static bool lbl_ready;
 /* the name table (lbl_names, lbl_n) is complete; it never changes again, so its entries are read
  * without labels_lock. lbl_ready only says a refresh of the images finished. */
@@ -926,19 +939,13 @@ static void lbl_put(uint64_t a, uint32_t idx)
     st_lbl_addrs++;
 }
 
-typedef struct { const struct mach_header_64 *h; const char *path; uint32_t *ind; uint32_t nind, capind; } lbl_scan;
+typedef struct { const struct mach_header_64 *h; uint32_t *ind; uint32_t nind, capind; } lbl_scan;
 
 static void lbl_hit(void *ctx, size_t i, int kind, uint64_t off)
 {
     lbl_scan *sc = ctx;
     if (kind == EX_ADDR) lbl_put((uint64_t)(uintptr_t)sc->h + off, (uint32_t)i);
     else if (sc->ind && sc->nind < sc->capind) sc->ind[sc->nind++] = (uint32_t)i;
-}
-
-static bool lbl_seen_has(const struct mach_header_64 *h)
-{
-    for (uint32_t k = 0; k < lbl_nseen; k++) if (lbl_seen[k] == h) return true;
-    return false;
 }
 
 static void labels_init(void)
@@ -960,40 +967,37 @@ static void labels_refresh(void)
     uint32_t n = _dyld_image_count();
     if (__atomic_load_n(&lbl_ready, __ATOMIC_ACQUIRE) && __atomic_load_n(&lbl_count, __ATOMIC_ACQUIRE) == n) return;
     /* dyld's lists are read before labels_lock is taken */
-    size_t bytes = ((size_t)n + 1) * (sizeof(void *) * 2);
-    const void **imgs = map_zero(bytes);
+    size_t bytes = ((size_t)n + 1) * sizeof(void *);
+    const struct mach_header_64 **imgs = map_zero(bytes);
     if (!imgs) return;
     uint32_t m = 0;
     for (uint32_t k = 0; k < n; k++) {
         const struct mach_header *h = _dyld_get_image_header(k);
-        const char *p = _dyld_get_image_name(k);
-        if (h && h->magic == MH_MAGIC_64) { imgs[2 * m] = h; imgs[2 * m + 1] = p; m++; }
+        if (h && h->magic == MH_MAGIC_64) imgs[m++] = (const void *)h;
     }
     uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     enum { NIND = 256 };
-    struct { const char *path; uint32_t idx; } ind[NIND];
+    struct { const struct mach_header_64 *h; uint32_t idx; } ind[NIND];
     uint32_t nind = 0;
     hao_crit_enter();
     pthread_mutex_lock(&labels_lock);
     if (!lbl_names_ready) { labels_init(); __atomic_store_n(&lbl_names_ready, true, __ATOMIC_RELEASE); }
     for (uint32_t k = 0; k < m; k++) {
-        const struct mach_header_64 *h = imgs[2 * k];
-        if (lbl_seen_has(h)) continue;
-        if (lbl_nseen == lbl_capseen) {
-            uint32_t nc = lbl_capseen ? 2 * lbl_capseen : 1024;
-            const struct mach_header_64 **ns = map_zero(nc * sizeof *ns);
-            if (!ns) break;
-            if (lbl_seen) { memcpy(ns, lbl_seen, lbl_nseen * sizeof *ns); munmap(lbl_seen, lbl_capseen * sizeof *ns); }
-            lbl_seen = ns; lbl_capseen = nc;
-        }
-        lbl_seen[lbl_nseen++] = h;
+        const struct mach_header_64 *h = imgs[k];
+        /* The first text edit can load more frameworks. Check the whole
+         * snapshot by header (dyld can reorder it), without rescanning the
+         * list of old headers for every image. If full, still walk the trie. */
+        bool fresh;
+        uint64_t *seen = hao_gmap_claim1(&lbl_seen, (uintptr_t)h, &fresh);
+        if (seen && !fresh) continue;
+        if (seen) { seen[1] = 1; hao_gmap_publish1(&lbl_seen, seen, (uintptr_t)h); }
         st_lbl_images++;
         trie_t t;
         if (!trie_of(h, &t)) continue;
         uint32_t idx[64];
-        lbl_scan sc = {h, imgs[2 * k + 1], idx, 0, 64};
+        lbl_scan sc = {h, idx, 0, 64};
         trie_walk(&t, lbl_name_at, NULL, lbl_n, lbl_hit, &sc);
-        for (uint32_t j = 0; j < sc.nind && nind < NIND; j++) ind[nind].path = sc.path, ind[nind++].idx = idx[j];
+        for (uint32_t j = 0; j < sc.nind && nind < NIND; j++) ind[nind].h = h, ind[nind++].idx = idx[j];
     }
     pthread_mutex_unlock(&labels_lock);
     hao_crit_leave();
@@ -1001,8 +1005,10 @@ static void labels_refresh(void)
     uint64_t t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     st_lbl_ind += nind;
     for (uint32_t k = 0; k < nind; k++) {
-        if (!ind[k].path) continue;
-        void *hd = dlopen(ind[k].path, RTLD_LAZY | RTLD_NOLOAD);
+        /* Only indirect exports need a path. Ask dyld outside labels_lock. */
+        const char *path = dyld_image_path_containing_address(ind[k].h);
+        if (!path) continue;
+        void *hd = dlopen(path, RTLD_LAZY | RTLD_NOLOAD);
         if (!hd) continue;
         const lbl_name *names = lbl_names;
 #ifdef HAO_TEST_SWITCHES
@@ -1133,6 +1139,17 @@ static uint16_t enum_fn_regs(const char *gname)
     return 0;
 }
 
+/* dyld's selected implementation can differ from the linked resolver
+ * (memcpy), and dladdr can report an unrelated preceding symbol for a
+ * stripped Swift export. Check the image and the resolved export itself.
+ * Only used at bind time with fixed names and system image paths. */
+static bool resolved_system_entry(uint64_t address, const char *symbol, const char *library)
+{
+    const void *pc = (const void *)(uintptr_t)address;
+    const char *path = dyld_image_path_containing_address(pc);
+    return path && !strcmp(path, library) && hao_dlsym(symbol + 1) == pc;
+}
+
 /* For these C leaf APIs the two ABIs agree on integer/pointer arguments
  * and a single GP return. Require the actual native symbol address too:
  * a different library can export the same name with different semantics.
@@ -1140,7 +1157,8 @@ static uint16_t enum_fn_regs(const char *gname)
 static bool memory_leaf(uint64_t address, const char *symbol)
 {
     if (symbol[0] != '_' || (symbol[1] != 'm' && symbol[1] != 's')) return false;
-#define LEAF(fn) if (address == (uint64_t)(uintptr_t)&fn && !strcmp(symbol, "_" #fn)) return true
+#define LEAF(fn) if (!strcmp(symbol, "_" #fn)) return address == (uint64_t)(uintptr_t)&fn || \
+                    resolved_system_entry(address, symbol, "/usr/lib/system/libsystem_platform.dylib")
     LEAF(memcmp); LEAF(memmove); LEAF(memcpy); LEAF(memset); LEAF(memchr);
     LEAF(strlen); LEAF(strcmp); LEAF(strncmp); LEAF(strchr); LEAF(strrchr);
 #undef LEAF
@@ -1153,6 +1171,93 @@ static bool exact_library_entry(uint64_t address, const char *symbol, const char
     const void *pc = (const void *)(uintptr_t)address;
     return dladdr(pc, &info) && pc == info.dli_saddr && info.dli_sname && info.dli_fname &&
            !strcmp(info.dli_fname, library) && !strcmp(info.dli_sname, symbol + 1);
+}
+
+/* Sampling an animation or input clock frequently leaves the previous
+ * timestamp in a caller-saved register. None of these integer-returning
+ * clocks takes a callback. Require the actual libSystem export. */
+static bool clock_leaf(uint64_t address, const char *symbol)
+{
+    if (!strncmp(symbol, "_clock_", 7) &&
+        (!strcmp(symbol, "_clock_gettime_nsec_np") || !strcmp(symbol, "_clock_gettime")))
+        return exact_library_entry(address, symbol, "/usr/lib/system/libsystem_c.dylib");
+    if (!strncmp(symbol, "_mach_", 6) &&
+        (!strcmp(symbol, "_mach_absolute_time") || !strcmp(symbol, "_mach_continuous_time") ||
+         !strcmp(symbol, "_mach_approximate_time") || !strcmp(symbol, "_mach_timebase_info")))
+        return exact_library_entry(address, symbol, "/usr/lib/system/libsystem_kernel.dylib");
+    return false;
+}
+
+/* Fixed synchronous Swift entries with no guest stack arguments. The
+ * regular Swift bridge still supplies indirect results, FP registers and
+ * swiftself. Keep x0 for indirect Text/root values and NSString. */
+static int swift_register_mask(uint64_t address, const char *symbol)
+{
+    if (!strcmp(symbol, "_$s7SwiftUI14ScrollGeometryV13contentOffsetSo7CGPointVvg") ||
+        !strcmp(symbol, "_$s7SwiftUI17EnvironmentValuesV9lineLimitSiSgvg") ||
+        !strcmp(symbol, "_$s7SwiftUI17EnvironmentValuesV9lineLimitSiSgvs") ||
+        !strcmp(symbol, "_$s7SwiftUI4FontV6system4size6weight6designAC12CoreGraphics7CGFloatV_AC6WeightVSgAC6DesignOSgtFZ") ||
+        !strcmp(symbol, "_$s7SwiftUI12_FrameLayoutV5width6height9alignmentAC12CoreGraphics7CGFloatVSg_AjA9AlignmentVtcfC") ||
+        !strcmp(symbol, "_$s7SwiftUI10EdgeInsetsV4_allAC12CoreGraphics7CGFloatV_tcfC") ||
+        !strcmp(symbol, "_$s7SwiftUI4TextV4fontyAcA4FontVSgF") ||
+        !strcmp(symbol, "_$s7SwiftUI4TextVyACxcSyRzlufC") ||
+        !strcmp(symbol, "_$s7SwiftUI19HorizontalAlignmentV6centerACvgZ") ||
+        !strcmp(symbol, "_$s7SwiftUI17VerticalAlignmentV6centerACvgZ") ||
+        !strcmp(symbol, "_$s7SwiftUI17VerticalAlignmentV6bottomACvgZ") ||
+        !strcmp(symbol, "_$s7SwiftUI19HorizontalAlignmentV7leadingACvgZ") ||
+        !strcmp(symbol, "_$s7SwiftUI9AlignmentV7leadingACvgZ") ||
+        !strcmp(symbol, "_$s7SwiftUI9AlignmentV6centerACvgZ") ||
+        !strcmp(symbol, "_$s7SwiftUI5ColorV4blueACvgZ") ||
+        !strcmp(symbol, "_$s7SwiftUI4FontV6WeightV8semiboldAEvgZ") ||
+        !strcmp(symbol, "_$s7SwiftUI4EdgeO3SetV10horizontalAEvgZ")) {
+        if (!resolved_system_entry(address, symbol, "/System/Library/Frameworks/SwiftUICore.framework/Versions/A/SwiftUICore") &&
+            !resolved_system_entry(address, symbol, "/System/Library/Frameworks/SwiftUI.framework/Versions/A/SwiftUI")) return -1;
+        return !strcmp(symbol, "_$s7SwiftUI4TextVyACxcSyRzlufC") ? 1 : 0;
+    }
+    if (!strcmp(symbol, "_$s7SwiftUI13NSHostingViewC04rootD0xvsTj") ||
+        !strcmp(symbol, "_$s7SwiftUI13NSHostingViewC04rootD0ACyxGx_tcfc"))
+        return resolved_system_entry(address, symbol, "/System/Library/Frameworks/SwiftUI.framework/Versions/A/SwiftUI") ? 1 : -1;
+    bool list_count = !strcmp(symbol, "_$s7SwiftUI4ViewPAAE14_viewListCount6inputsSiSgAA01_ceF6InputsV_tFZ");
+    if (!strcmp(symbol, "_$s7SwiftUI4ViewPAAE05_makeC04view6inputsAA01_C7OutputsVAA11_GraphValueVyxG_AA01_C6InputsVtFZ") ||
+        !strcmp(symbol, "_$s7SwiftUI4ViewPAAE05_makeC4List4view6inputsAA01_cE7OutputsVAA11_GraphValueVyxG_AA01_cE6InputsVtFZ") ||
+        list_count) {
+        /* _makeView and _makeViewList receive two indirect values, type
+         * metadata and a witness table. _viewListCount has one indirect
+         * input. Swift self and the indirect result use separate registers. */
+        if (!resolved_system_entry(address, symbol, "/System/Library/Frameworks/SwiftUICore.framework/Versions/A/SwiftUICore") &&
+            !resolved_system_entry(address, symbol, "/System/Library/Frameworks/SwiftUI.framework/Versions/A/SwiftUI")) return -1;
+        return list_count ? 1 : 3;
+    }
+    if (!strcmp(symbol, "_$ss11_StringGutsV4growyySiF") ||
+        !strcmp(symbol, "_$ss11_StringGutsV16_foreignCopyUTF84intoSiSgSrys5UInt8VG_tF") ||
+        !strcmp(symbol, "_$ss27_stringCompareWithSmolCheck__9expectingSbs11_StringGutsV_ADs01_G16ComparisonResultOtF") ||
+        !strcmp(symbol, "_$sSs8UTF8ViewV8distance4from2toSiSS5IndexV_AGtF") ||
+        !strcmp(symbol, "_$sSd11descriptionSSvg") ||
+        !strcmp(symbol, "_$ss23CustomStringConvertibleP11descriptionSSvgTj"))
+        return exact_library_entry(address, symbol, "/usr/lib/swift/libswiftCore.dylib") ? 0 : -1;
+    if (strncmp(symbol, "_$sSS", 5)) return -1;
+    const char *library;
+    int mask = 0;
+    if (!strcmp(symbol, "_$sSS8UTF8ViewV13_foreignIndex5afterSS0D0VAF_tF") ||
+        !strcmp(symbol, "_$sSS8UTF8ViewV17_foreignSubscript8positions5UInt8VSS5IndexV_tF") ||
+        !strcmp(symbol, "_$sSS8UTF8ViewV13_foreignIndex_8offsetBySS0D0VAF_SitF") ||
+        !strcmp(symbol, "_$sSS8UTF8ViewV13_foreignCountSiyF") ||
+        !strcmp(symbol, "_$sSS9UTF16ViewV13_foreignCountSiyF") ||
+        !strcmp(symbol, "_$sSS9UTF16ViewV5countSivg") ||
+        !strcmp(symbol, "_$sSS9UTF16ViewV5index_8offsetBySS5IndexVAF_SitF") ||
+        !strcmp(symbol, "_$sSS9UTF16ViewV16_nativeGetOffset3forSiSS5IndexV_tF") ||
+        !strcmp(symbol, "_$sSS8IteratorV4nextSJSgyF") ||
+        !strcmp(symbol, "_$sSSySJSS5IndexVcig") ||
+        !strcmp(symbol, "_$sSS5countSivg") ||
+        !strcmp(symbol, "_$sSS6appendyySSF"))
+        library = "/usr/lib/swift/libswiftCore.dylib";
+    else if (!strcmp(symbol, "_$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF"))
+        library = "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation";
+    else if (!strcmp(symbol, "_$sSS10FoundationE36_unconditionallyBridgeFromObjectiveCySSSo8NSStringCSgFZ")) {
+        library = "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation";
+        mask = 1;
+    } else return -1;
+    return exact_library_entry(address, symbol, library) ? mask : -1;
 }
 
 /* Known native runtime signatures. ARC can operate on a block, so keep
@@ -1173,45 +1278,48 @@ static int runtime_callback_mask(uint64_t address, const char *symbol)
         if (!strcmp(symbol, "_$sSS4hash4intoys6HasherVz_tF") ||
             !strcmp(symbol, "_$ss6HasherV5_seedABSi_tcfC") ||
             !strcmp(symbol, "_$ss6HasherV9_finalizeSiyF") ||
-            !strcmp(symbol, "_$ss6HasherV8_combineyySuF") ||
-            !strcmp(symbol, "_$ss27_stringCompareWithSmolCheck__9expectingSbs11_StringGutsV_ADs01_G16ComparisonResultOtF"))
+            !strcmp(symbol, "_$ss6HasherV8_combineyySuF"))
             mask = 0;
         else if (!strcmp(symbol, "_$ss018_bridgeAnyObjectToB0yypyXlSgF") ||
                  !strcmp(symbol, "_$ss27_bridgeAnythingToObjectiveCyyXlxlF") ||
                  !strcmp(symbol, "_$ss11AnyHashableVyABxcSHRzlufC"))
             mask = 1;
-        else if (!strcmp(symbol, "_$sSS10FoundationE36_unconditionallyBridgeFromObjectiveCySSSo8NSStringCSgFZ")) {
-            library = "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation";
-            mask = 1;   /* NSString? */
-        } else if (!strcmp(symbol, "_$s11Observation0A9RegistrarV6access_7keyPathyx_s03KeyE0Cyxq_GtAA10ObservableRzr0_lF")) {
+        else if (!strcmp(symbol, "_$s11Observation0A9RegistrarV6access_7keyPathyx_s03KeyE0Cyxq_GtAA10ObservableRzr0_lF")) {
             library = "/usr/lib/swift/libswiftObservation.dylib";
             mask = 3;   /* subject, key path; no closure argument */
         } else return -1;
     } else if (!strncmp(symbol, "_objc_", 6)) {
         library = "/usr/lib/libobjc.A.dylib";
-        if (!strcmp(symbol, "_objc_retain") || !strcmp(symbol, "_objc_release") ||
+        if (!strcmp(symbol, "_objc_autoreleasePoolPush") || !strcmp(symbol, "_objc_autoreleasePoolPop")) mask = 0;
+        else if (!strcmp(symbol, "_objc_retain") || !strcmp(symbol, "_objc_release") ||
             !strcmp(symbol, "_objc_autorelease") || !strcmp(symbol, "_objc_autoreleaseReturnValue") ||
             !strcmp(symbol, "_objc_retainAutoreleasedReturnValue") || !strcmp(symbol, "_objc_claimAutoreleasedReturnValue") ||
             !strcmp(symbol, "_objc_retainAutoreleaseReturnValue") || !strcmp(symbol, "_objc_retainAutorelease") ||
-            !strcmp(symbol, "_objc_retainBlock")) mask = 1;
+            !strcmp(symbol, "_objc_retainBlock") || !strcmp(symbol, "_objc_opt_self") ||
+            !strcmp(symbol, "_objc_opt_class") || !strcmp(symbol, "_objc_opt_isKindOfClass") ||
+            !strcmp(symbol, "_objc_opt_respondsToSelector")) mask = 1;
         else if (!strcmp(symbol, "_objc_storeStrong") || !strcmp(symbol, "_objc_storeWeak") ||
                  !strcmp(symbol, "_objc_initWeak")) mask = 2;
         else return -1;
     } else if (!strncmp(symbol, "_swift_", 7)) {
         library = "/usr/lib/swift/libswiftCore.dylib";
         if (!strcmp(symbol, "_swift_unknownObjectRetain") || !strcmp(symbol, "_swift_unknownObjectRelease") ||
-            !strcmp(symbol, "_swift_getObjectType")) mask = 1;
+            !strcmp(symbol, "_swift_getObjectType") || !strcmp(symbol, "_swift_dynamicCastObjCClass")) mask = 1;
         else if (!strcmp(symbol, "_swift_getEnumTagSinglePayloadGeneric")) mask = 1 << 3;   /* payload tag reader */
         else if (!strcmp(symbol, "_swift_storeEnumTagSinglePayloadGeneric")) mask = 1 << 4; /* payload tag writer */
-        else if (!strcmp(symbol, "_swift_conformsToProtocol2") ||
+        else if (!strcmp(symbol, "_swift_conformsToProtocol2") || !strcmp(symbol, "_swift_getObjCClassMetadata") ||
                  !strcmp(symbol, "_swift_unknownObjectWeakLoadStrong") ||
                  !strcmp(symbol, "_swift_unknownObjectWeakDestroy") ||
                  !strcmp(symbol, "_swift_unknownObjectWeakCopyInit") ||
                  !strcmp(symbol, "_swift_getGenericMetadata") || !strcmp(symbol, "_swift_getWitnessTable") ||
+                 !strcmp(symbol, "_swift_getOpaqueTypeConformance2") ||
                  !strcmp(symbol, "_swift_getEnumCaseMultiPayload") || !strcmp(symbol, "_swift_storeEnumTagMultiPayload") ||
                  !strcmp(symbol, "_swift_getTypeByMangledNameInContext2") ||
                  !strcmp(symbol, "_swift_getTypeByMangledNameInContextInMetadataState2")) mask = 0;
         else return -1;
+    } else if (!strcmp(symbol, "__swift_pod_destroy")) {
+        library = "/usr/lib/swift/libswiftCore.dylib";
+        mask = 0;   /* trivial value destroy witness, only storage and metadata */
     } else if (!strcmp(symbol, "_os_unfair_lock_lock") || !strcmp(symbol, "_os_unfair_lock_unlock")) {
         library = "/usr/lib/system/libsystem_platform.dylib";
         mask = 0;
@@ -1235,7 +1343,7 @@ static void make_plan(hao_plan *p, uint64_t native, const char *gname, const hao
     uint64_t gh = 0, nh = 0;
     bool thunk = r && (r->flags & HAO_IFR_THUNK) && !hao_opt.no_thunks && hao_thunks_pair(v->str + r->thunk, &gh, &nh);
     if (r && (r->flags & HAO_IFR_THUNK) && !thunk) __atomic_fetch_add(&st_thunk_missing, 1, __ATOMIC_RELAXED);
-    if (!tsrc && !r && memory_leaf(native, gname)) {
+    if (!tsrc && !r && (memory_leaf(native, gname) || clock_leaf(native, gname))) {
         p->cls = HAO_BR_EXACT;
         p->src = HAO_BRS_SIGDB;
         p->flags |= HAO_PLAN_MASKED;
@@ -1317,12 +1425,20 @@ static void make_plan(hao_plan *p, uint64_t native, const char *gname, const hao
         if (mask >= 0) {
             p->flags |= HAO_PLAN_MASKED;
             p->argmask = (uint16_t)mask;
-            /* Exact C entry points only. ARC operands can be guest blocks,
+            /* Exact runtime entry points only. ARC operands can be guest blocks,
              * so unlike plain memory leaves they retain their callback mask
-             * even on the direct path. Metadata operations can return pairs. */
+             * even on the direct path. The three swiftcc lookups ending in
+             * 2 use 3, 4 or 5 integer registers, no swiftself, error or
+             * indirect result and return a single pointer on both targets.
+             * Keep two-word metadata responses on the full ABI. */
             if (!p->swiftcall && !p->swift_enum && p->flags == HAO_PLAN_MASKED &&
                 (!strncmp(gname, "_objc_", 6) || !strncmp(gname, "_os_unfair_lock_", 16) ||
-                 !strcmp(gname, "_swift_unknownObjectRetain") || !strcmp(gname, "_swift_unknownObjectRelease"))) {
+                 !strcmp(gname, "_swift_unknownObjectRetain") || !strcmp(gname, "_swift_unknownObjectRelease") ||
+                 !strcmp(gname, "_swift_getObjectType") || !strcmp(gname, "_swift_dynamicCastObjCClass") ||
+                 !strcmp(gname, "_swift_getObjCClassMetadata") || !strcmp(gname, "_swift_getWitnessTable") ||
+                 !strcmp(gname, "_swift_getOpaqueTypeConformance2") ||
+                 !strcmp(gname, "_swift_getTypeByMangledNameInContext2") ||
+                 !strcmp(gname, "_swift_getTypeByMangledNameInContextInMetadataState2"))) {
                 p->cls = HAO_BR_EXACT;
                 p->src = HAO_BRS_SIGDB;
                 p->raw = 1;
@@ -1331,7 +1447,11 @@ static void make_plan(hao_plan *p, uint64_t native, const char *gname, const hao
     }
     if (!r && p->cls == HAO_BR_UNKNOWN && p->kind == HAO_KIND_SITEPACK &&
         !(p->flags & (HAO_PLAN_SWIFTASYNC | HAO_PLAN_ASYNCARG))) {
-        int mask = hao_swift_static_getter(gname) ? 0 : runtime_callback_mask(native, gname);
+        int mask = swift_register_mask(native, gname);
+        if (mask >= 0) {
+            p->kind = 0;
+            p->register_args = 1;
+        } else mask = hao_swift_static_getter(gname) ? 0 : runtime_callback_mask(native, gname);
         if (mask >= 0) {
             p->flags |= HAO_PLAN_MASKED;
             p->argmask = (uint16_t)mask;
@@ -2193,9 +2313,8 @@ static void note_value_witness(hao_thread *t, hao_plan *p, const void *image)
         while (slot < 6 && ((slot == 1) != (reg == 1) || fn[slot] != p->native)) slot++;
         if (slot == 6 || !hao_probe_read_words(t, w[2], &descriptor, 1) ||
             (descriptor & 31) != (w[1] == 0x200 ? 17 : 18)) continue;
-        Dl_info info;
         hao_crit_enter();
-        bool same = dladdr((const void *)(uintptr_t)w[2], &info) && info.dli_fbase == image;
+        bool same = dyld_image_header_containing_address((const void *)(uintptr_t)w[2]) == image;
         hao_crit_leave();
         if (!same) continue;
         p->witness_slot = (uint8_t)slot;

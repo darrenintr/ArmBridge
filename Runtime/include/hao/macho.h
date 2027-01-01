@@ -120,7 +120,6 @@ struct hao_image {
     size_t nfstarts;
     uint64_t *fnslots;          /* chained-fixup rebase slots whose target is a guest function start */
     size_t nfnslots, capfnslots;
-    void *jit_slot;             /* code-cache word holding `base` for PIC code */
     void *aot;                  /* loaded AOT cache in the code cache (jit.c aot_publish) */
     uint64_t aot_size, aot_cpu; /* its size and the CPU profile it was translated under (hao/aot.h cpu_profile) */
     void *aot_mapped;           /* initialized runtime image pinned with its immutable mapped-code descriptor */
@@ -275,13 +274,15 @@ bool hao_is_arm_only_loadable(const char *path, bool dylib);   /* an ARM-only MH
 hao_image *hao_load_dlopen_cb(const char *path, bool universal, hao_resolver resolve, hao_mapped_fn mapped, void *ctx, char *err, size_t errlen);
 hao_image *hao_load_bundle_cb(const char *path, hao_resolver resolve, hao_mapped_fn mapped, void *ctx,
                               char *err, size_t errlen);
-/* The generation of the native-target caches (runtime.c run_loop): what a guest branch to a
- * non-guest address resolves to (shared-cache redirect, x1, bridge plan) is remembered per thread
- * until the next call of hao_ncache_invalidate, which whatever can change that answer makes after
- * the change is visible: an image registered or released (here), a plan inserted or replaced
- * (bridge.c tab_put). */
-extern uint64_t hao_ncache_gen;   /* src/macho.c */
-static inline void hao_ncache_invalidate(void) { __atomic_add_fetch(&hao_ncache_gen, 1, __ATOMIC_SEQ_CST); }
+/* A new binding can resolve a missing symbol. Only replacements, image
+ * changes and fork can invalidate a settled native target. */
+extern uint64_t hao_ncache_gen, hao_binding_gen;
+static inline void hao_binding_added(void) { __atomic_add_fetch(&hao_binding_gen, 1, __ATOMIC_SEQ_CST); }
+static inline void hao_ncache_invalidate(void)
+{
+    __atomic_add_fetch(&hao_ncache_gen, 1, __ATOMIC_SEQ_CST);
+    hao_binding_added();
+}
 /* Bumped whenever a guest image is registered or released (here), and only then: answers derived
  * from guest images (a guest type's walk facts, swiftvalue/Facts.c) are remembered per generation. */
 extern uint64_t hao_image_gen;   /* src/macho.c */

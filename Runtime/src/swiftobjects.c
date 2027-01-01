@@ -311,7 +311,7 @@ void hao_swift_objects_raw_args(hao_thread *t)
     if (maybe_object(t->cpu.x[1], lo, hi)) prepare(t, t->cpu.x[1]);
 }
 
-/* A proven unary Swift ARC entry only takes the object in x0. */
+/* A verified unary ARC entry only takes the object in x0. */
 void hao_swift_object_raw_arg(hao_thread *t)
 {
     prepare(t, t->cpu.x[0]);
@@ -365,7 +365,7 @@ void hao_swift_objects_result(hao_thread *t, uint64_t target, uint64_t indirect)
 }
 
 /* hao_swift_objects_result for a leaf run on another state (jit.c hao_jit_leaf_run): its result registers X */
-void hao_swift_objects_leaf_result(hao_thread *t, uint64_t target, uint64_t x[4])
+void hao_swift_objects_leaf_result(hao_thread *t, uint64_t target, uint64_t x[4], uint64_t indirect)
 {
     if (__atomic_load_n(&factory_count, __ATOMIC_RELAXED)) {
         size_t h = hash(target, FACTORY_SLOTS - 1);
@@ -386,6 +386,8 @@ void hao_swift_objects_leaf_result(hao_thread *t, uint64_t target, uint64_t x[4]
     uint64_t lo = __atomic_load_n(&object_min, __ATOMIC_ACQUIRE), hi = __atomic_load_n(&object_max, __ATOMIC_ACQUIRE);
     for (int k = 0; k < 4; k++)
         if (maybe_object(x[k], lo, hi)) prepare(t, x[k]);
+    uint64_t first;
+    if (indirect && read_memory(t, indirect, &first, sizeof first)) prepare(t, first);
 }
 
 static void note_factory(uint64_t f)

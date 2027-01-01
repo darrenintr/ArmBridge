@@ -61,8 +61,7 @@ typedef struct hao_cpu {
     uint32_t excl_pair;      /* 0x14c: the monitor was set by LDXP/LDAXP */
     uint64_t insn_count;     /* 0x150: interpreter/helper statistics */
     uint64_t host_scratch[5];/* 0x158 */
-    /* runtime entry points, so translated code is position independent
-     * (identical bytes for JIT and AOT): */
+    /* Runtime entry points keep process-specific host addresses out of AOT code. */
     uint64_t rt_helper;      /* 0x180: int helper(cpu, uint64_t descriptor, pc, declined);
                               * low32 = original ARM word, high32 = internal tag */
     uint64_t rt_exit;        /* 0x188: exit stub */

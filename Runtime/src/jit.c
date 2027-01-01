@@ -20,7 +20,12 @@
  */
 #include "hao/runtime.h"
 #include <errno.h>
+#include "hao/a64_imm.h"
+/* Tests/JITCore.c runs the real emitter and dispatch stubs with an
+ * in-memory image and no Darwin VM or native loader. */
+#ifndef HAO_JIT_EMIT_TEST
 #include <libkern/OSByteOrder.h>
+#endif
 #include "hao/cpufeat.h"
 #include "hao/x86.h"
 #include "hao/a64_cond.h"
@@ -31,10 +36,10 @@
 #include <pthread.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#ifndef HAO_JIT_EMIT_TEST
 #include <sys/sysctl.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
-#include "hao/a64_imm.h"
 #include "hao/aot.h"
 #include "hao/aot_mapped_vm.h"
 #include "hao/gmap.h"
@@ -51,6 +56,7 @@
 #include <mach-o/loader.h>
 #include <mach-o/getsect.h>
 #include <crt_externs.h>
+#endif
 
 #define BITS(x, hi, lo) (((x) >> (lo)) & ((1u << ((hi) - (lo) + 1)) - 1))
 #define BIT(x, n) (((x) >> (n)) & 1u)
@@ -115,6 +121,9 @@ static jtab *table;                   /* current table; atomic */
 static uint32_t table_used;           /* under jit_lock (the current table's used, for messages) */
 static uint64_t st_table_bytes;
 static int cache_full;                /* atomic: no new blocks; misses run in the interpreter */
+static void *branch_stub;              /* JIT direct branch miss */
+static void *return_branch_stub;       /* unlinked native return */
+static void *fused_miss_stub;          /* BLR after its inline jump-cache miss */
 static void *exit_stub;               /* restores host state, returns eax */
 static void *probe_stub;              /* jump-cache miss: probes the translation table (build_stubs) */
 static void *fused_stub;              /* a BL to an import stub calls it (build_stubs, t_bl_import) */
@@ -183,6 +192,7 @@ static unsigned helper_group(uint32_t i)
 static uint64_t st_sites, st_sites_unaligned, st_link_skips;   /* chainable exits emitted / not 4-aligned; links refused */
 static uint64_t st_fused;             /* instructions folded into the one before them (constant chains) */
 static uint64_t st_fused_calls;       /* BLs to import stubs emitted as fused calls (t_bl_import) */
+static uint64_t st_local_loops;       /* conditional jumps to a pinned loop body */
 static uint64_t st_cached_tests;      /* adjacent null/tag tests emitted without an intermediate exit */
 static uint64_t st_closure_values;    /* Swift function values made through a literal (closure_value) */
 static uint64_t st_fl_exits, st_fl_unsaved;   /* direct exits reached with NZCV in EFLAGS / of those, left unsaved */
@@ -192,11 +202,12 @@ static int jit_disabled_native;       /* HAO_JIT_HELPERS_ONLY=1: every insn via 
 /* The optional CPU features (hao/cpufeat.h) the JIT translates for: this
  * process's, reduced to what the translator consults, fixed once the switch
  * snapshot is taken. Emission reads the profile from its tctx, never from
- * here: an AOT block is re-emitted under its file's profile (aot_cpu_at). */
+ * here: an AOT block is re-emitted under its file's profile (emission_profile). */
 static uint64_t jit_cpu;
 static pthread_once_t jit_cpu_once = PTHREAD_ONCE_INIT;
 static void jit_cpu_init(void) { jit_cpu = hao_cpu_features() & HAO_CPU_JIT; }
 
+#ifndef HAO_JIT_EMIT_TEST
 /* ------------------------------------------------------------ tables */
 
 /* The home slot, as exit_indirect's inline probe computes it: x ^ x >> 10 ^
@@ -304,7 +315,7 @@ static bool insert(uint64_t pc, void *code)
  * runs on a thread that holds one (it would wait on itself). Under
  * jit_lock nothing else is locked, no guest code runs and no I/O is done.
  *
- * jit_lock owns cache_ptr, table[] inserts and table_used, im->jit_slot,
+ * jit_lock owns cache_ptr, table[] inserts and table_used,
  * im->aot and the translation statistics. */
 static pthread_mutex_t jit_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -751,6 +762,8 @@ static void rmap_add(const void *code, uint64_t pc)
     __atomic_store_n(&rmap_n, n + 1, __ATOMIC_RELEASE);
 }
 
+#endif /* !HAO_JIT_EMIT_TEST */
+
 /* ------------------------------------------------------- translation */
 
 #define RC_SLOTS 6                      /* host registers of the guest register cache (rc_host) */
@@ -769,10 +782,9 @@ typedef struct {
     uint64_t cpu;           /* optional CPU features (hao/cpufeat.h) this code may use */
     bool mapped_text;       /* immutable direct exits never publish a patch site */
     bool pic;               /* AOT: every guest address must be base-relative */
-    bool wknown;            /* JIT: the code's final address is the buffer's + wdelta */
-    intptr_t wdelta;
+    intptr_t wdelta;        /* JIT write view to executable address */
     bool not_pic;           /* ... and one was not (the blob is not written) */
-    bool live_out[MAX_BLOCK_INSNS + 1];
+    uint8_t live_out[MAX_BLOCK_INSNS + 1];
     int idx;
     /* the block being emitted, for translators that look at the next
      * instructions; `skip` of them were folded into the current one */
@@ -799,6 +811,8 @@ typedef struct {
     int8_t rc_slot[32];                 /* x0..x30, SP (31): the slot holding its value, or -1 */
     uint32_t rc_regs[RC_SLOTS];         /* the guest registers whose value a slot holds (bit 31: SP) */
     uint32_t rc_used[RC_SLOTS], rc_tick;
+    uint32_t loop_regs, loop_pin;       /* input registers and their reserved slots */
+    size_t loop_body;
     uint32_t rc_pin;                    /* slots the current instruction still reads or computes in */
     uint32_t rc_live[MAX_BLOCK_INSNS];  /* registers read after instruction k before the block overwrites them */
     uint32_t rc_kill[MAX_BLOCK_INSNS];  /* registers instruction k overwrites in full (a subset) */
@@ -817,20 +831,28 @@ typedef struct {
 #define XR(n) xm(RBX, CPU_OFF_X(n))
 #define FLAGS xm(RBX, CPU_OFF_FLAGS)
 
-/* Load a guest address. Position independent when the target is within
- * +-2GB of the image base: mov reg,[rip+slot]; lea reg,[reg+off]. Else an
- * absolute immediate, which is right only for code that stays in this
- * process (the JIT, code outside any image); an AOT blob must not contain
- * one, since loading it patches only the base slot. */
+/* Signal recovery must use the profile of this block. A loaded AOT
+ * cache can coexist with older JIT blocks for the very same image. */
+static void emission_profile(tctx *t, const hao_image *im, uint64_t code)
+{
+    uint8_t *a = __atomic_load_n(&im->aot, __ATOMIC_ACQUIRE);
+    t->pic = a && code >= (uintptr_t)a && code - (uintptr_t)a < im->aot_size;
+    t->cpu = t->pic ? im->aot_cpu : jit_cpu;
+    t->base_slot = t->pic ? a : NULL;
+    t->base = im->base;
+}
+
+/* Only AOT needs rebasing. JIT addresses are process-local constants. */
 static void gaddr(tctx *t, int reg, uint64_t addr)
 {
+    if (!t->pic) { x_mov_ri(&t->b, reg, addr); return; }
     int64_t off = (int64_t)(addr - t->base);
     if (t->base_slot && off >= INT32_MIN && off <= INT32_MAX) {
         x_mov_ld_rip(&t->b, 8, reg, t->base_slot);
         if (off) x_lea(&t->b, 1, reg, xm(reg, (int32_t)off));
         return;
     }
-    if (t->pic) t->not_pic = true;
+    t->not_pic = true;
     x_mov_ri(&t->b, reg, addr);
 }
 
@@ -853,10 +875,20 @@ static void fl_from_eax(tctx *t)
     x_add_al_i8(&t->b, 0x7f);                /* OF = (al == 1) */
     x_sahf(&t->b);
 }
+/* Defer the expensive successor walk until a flag clobber actually
+ * needs the answer. Most instructions never use the live-out value. */
+enum { FL_AT_EXIT = 2 };
+static bool block_end_live(const tctx *t, uint64_t pc, const uint32_t *insns, int n);
+static bool flags_live(const tctx *t)
+{
+    uint8_t live = t->live_out[t->idx];
+    return live == FL_AT_EXIT ? block_end_live(t, t->pc, t->insns, t->n) : live != 0;
+}
+
 /* about to clobber EFLAGS inside an instruction that does not define flags */
 static void fl_clobber(tctx *t)
 {
-    if (t->in_eflags && t->dirty && t->live_out[t->idx]) fl_materialize(t);
+    if (t->in_eflags && t->dirty && flags_live(t)) fl_materialize(t);
     t->in_eflags = false;
     t->dirty = false;
 }
@@ -960,7 +992,7 @@ static int rc_victim(tctx *t)
     if (dead >= 0) best = dead;
     if (best < 0) return -1;
     if (t->rc_regs[best]) {
-        for (unsigned r = 0; r < 32; r++) if (t->rc_slot[r] == best) t->rc_slot[r] = -1;
+        t->rc_slot[__builtin_ctz(t->rc_regs[best])] = -1;   /* one register per slot */
         t->rc_regs[best] = 0;
         rc_note(t);
     }
@@ -1005,6 +1037,17 @@ static void ldx(tctx *t, int host, unsigned r, int sf, bool sp_ok)
 static void stx(tctx *t, unsigned r, int host, bool sp_ok)
 {
     if (r == 31 && !sp_ok) return;
+    int home = t->rc_slot[r];
+    if (t->loop_pin && t->rc_on && home >= 0 && (t->loop_pin & 1u << home)) {
+        /* Update the reserved input, preserving the write-through memory
+         * image. Drop the mapping while the register holds an uncommitted
+         * result, just as for an ordinary cache fill. */
+        rc_drop(t, r);
+        if (host != rc_host[home]) x_mov_rr(&t->b, 1, rc_host[home], host);
+        x_mov_st(&t->b, 8, XR(r), rc_host[home]);
+        rc_bind(t, home, r);
+        return;
+    }
     rc_drop(t, r);
     int s = rc_slot_of(host);
     if (s >= 0 && t->rc_regs[s]) {
@@ -1054,6 +1097,7 @@ static int rc_dst(tctx *t, unsigned r, int scratch, bool sp_ok)
 {
     if (r == 31 && !sp_ok) return scratch;
     int s;
+    if (t->loop_regs & 1u << r) return scratch;   /* stx updates the reserved slot */
     if (!t->rc_on || !(rc_later(t) & 1u << r) || (s = rc_victim(t)) < 0) return scratch;
     t->rc_pin |= 1u << s;
     return rc_host[s];
@@ -1066,7 +1110,7 @@ static int rc_dst(tctx *t, unsigned r, int scratch, bool sp_ok)
  * again (the plain translation is as short). */
 static bool rc_copy(tctx *t, unsigned rd, unsigned rs)
 {
-    if (!t->rc_on || rd == rs) return false;
+    if (!t->rc_on || rd == rs || (t->loop_regs & (1u << rd | 1u << rs))) return false;
     int s = t->rc_slot[rs];
     uint32_t later = rc_later(t);
     bool keep_s = later & 1u << rs, keep_d = later & 1u << rd;
@@ -1100,6 +1144,31 @@ static void exit_with(tctx *t, int reason)
 
 static bool exit_live(const tctx *t, uint64_t target);
 
+static void record_link(tctx *t, size_t j, uint64_t target)
+{
+    ST(st_sites);
+    if (j & 3) ST(st_sites_unaligned);
+    if (t->links) {
+        if (t->nlinks == t->caplinks) {
+            t->caplinks = t->caplinks ? 2 * t->caplinks : 1024;
+            t->links = hao_alloc_check(realloc(t->links, (size_t)t->caplinks * sizeof *t->links), "AOT branch links");
+        }
+        t->links[t->nlinks].site = (uint32_t)j;
+        t->links[t->nlinks].target = target;
+        t->nlinks++;
+    }
+}
+
+/* The JIT arena fits rel32. Dry emission already uses the RX address. */
+static size_t stub_branch(tctx *t, uint8_t opcode, const void *stub)
+{
+    intptr_t rel = (intptr_t)stub - ((intptr_t)t->b.p + t->wdelta + 5);
+    xb_u8(&t->b, opcode);
+    size_t j = xb_len(&t->b);
+    xb_u32(&t->b, (uint32_t)(int32_t)rel);
+    return j;
+}
+
 /* direct branch exit: patchable jmp to a link stub. NZCV still in EFLAGS
  * is saved unless the code at the target replaces it before reading it. */
 static void exit_direct(tctx *t, uint64_t target)
@@ -1118,36 +1187,50 @@ static void exit_direct(tctx *t, uint64_t target)
      * the alignment of the final address. */
     x_nopn(&t->b, (int)((3 - xb_len(&t->b)) & 3));
     size_t j = x_jmp32(&t->b);
-    ST(st_sites);
-    if (j & 3) ST(st_sites_unaligned);
-    size_t stub = xb_len(&t->b);
-    x_patch32(&t->b, j, stub);
-    if (t->links) {
-        if (t->nlinks == t->caplinks) {
-            t->caplinks = t->caplinks ? 2 * t->caplinks : 1024;
-            t->links = hao_alloc_check(realloc(t->links, (size_t)t->caplinks * sizeof *t->links), "AOT branch links");
-        }
-        t->links[t->nlinks].site = (uint32_t)j;
-        t->links[t->nlinks].target = target;
-        t->nlinks++;
-    }
+    record_link(t, j, target);
     gaddr(t, RAX, target);
     x_mov_st(&t->b, 8, xm(RBX, CPU_OFF_PC), RAX);
     if (t->mapped_text) {
         x_mov_mi(&t->b, 8, xm(RBX, CPU_OFF_SCRATCH0), 0);
     } else {
         x_lea_rip(&t->b, RCX, t->b.start + j);
+        if (!t->pic && !t->win) {
+            stub_branch(t, 0xe9, branch_stub);
+            return;
+        }
         x_mov_st(&t->b, 8, xm(RBX, CPU_OFF_SCRATCH0), RCX);
     }
     exit_with(t, HAO_EXIT_BRANCH);
+}
+
+/* Only native calls returning to the original x30 resume here.
+ * Place all padding before the call. Its return address must be the
+ * JMP opcode with an aligned rel32. The unlinked path gets this address
+ * in RCX from the fused stub and already has the target in cpu.pc. */
+static void exit_native_call(tctx *t, uint64_t resume, void *stub)
+{
+    if (t->pic) x_call_m(&t->b, xm(RBX, CPU_OFF_RT_FUSED));
+    else {
+        x_nopn(&t->b, (int)((2 - xb_len(&t->b)) & 3));
+        stub_branch(t, 0xe8, stub);
+    }
+    t->in_eflags = t->dirty = false;
+    if (t->loc_map) rc_reset(t);
+    if (t->rec_off) {
+        t->rec_off[t->idx + 1] = (uint32_t)xb_len(&t->b);
+        t->rec_fl[t->idx + 1] = false;
+        t->nrec = t->idx + 2;
+    }
+    if (t->pic) exit_direct(t, resume);
+    else record_link(t, stub_branch(t, 0xe9, return_branch_stub), resume);
 }
 
 /* Dispatch counters (--stats with AOT off, hao_opt.no_aot): every indirect exit by kind, and
  * where the probe stub sent the ones whose jump-cache slot missed. Emitted only when both are
  * set, which is fixed for the process, so every block is JIT code and hao_jit_locate's
  * re-emission of it has the same layout. Plain adds: approximate under threads. */
-enum { DX_RET, DX_BR, DX_BLR, DX_OTHER, DX_PROBE, DX_PROBE_HIT, DX_PROBE_MISS, DX_NATIVE_MADE,
-       DX_FUSED, DX_FUSED_HIT, DX_FUSED_MADE, DX_FUSED_BACK, DX_RET_MISS, DX_VICTIM_HIT, DX_RETURN_HIT, DX_RETURN_REFILL, DX_COUNT };
+enum { DX_RET, DX_BR, DX_BLR, DX_OTHER, DX_PROBE_KNOWN, DX_PROBE_HIT, DX_PROBE_MISS, DX_NATIVE_MADE,
+       DX_FUSED, DX_FUSED_BLR, DX_FUSED_HIT, DX_FUSED_MADE, DX_FUSED_BACK, DX_RET_MISS, DX_VICTIM_HIT, DX_RETURN_HIT, DX_RETURN_REFILL, DX_COUNT };
 static uint64_t st_dx[DX_COUNT];
 static bool jit_count_dispatch;
 static void dx_count_r(xbuf *b, int k, int r)
@@ -1182,12 +1265,20 @@ static void exit_indirect(tctx *t, int kind)
     size_t miss = x_jcc8(&t->b, XCC_NE);
     x_jmp_m(&t->b, xm(RCX, 8));
     x_patch8(&t->b, miss, xb_len(&t->b));
+    /* The guest hit path stays inline. Try a cached native call on a
+     * BLR miss, then chain its continuation without another cache probe. */
+    if (kind == DX_BLR && t->im && !t->pic && !hao_opt.no_chain) {
+        dx_count(&t->b, DX_FUSED_BLR);
+        exit_native_call(t, t->pc + 4u * (unsigned)(t->idx + 1), fused_miss_stub);
+        return;
+    }
     if (kind == DX_RET) dx_count(&t->b, DX_RET_MISS);
     x_jmp_m(&t->b, xm(RBX, CPU_OFF_RT_PROBE));
 }
 
 static void helper(tctx *t, uint32_t insn, uint64_t pc, bool declined)
 {
+    t->loop_regs = t->loop_pin = 0;
     rc_reset(t);   /* the interpreter may write any register; the call clobbers r9-r11 */
     fl_materialize(t);
     t->in_eflags = false;
@@ -1236,9 +1327,8 @@ static int flag_effect(uint32_t i)
 }
 
 /* For the register cache's choices only (rc_live), never for correctness:
- * the general registers (bit 31: SP or ZR) an instruction may read (a
- * superset: every register field unless the class is known), and some it
- * overwrites in full (a subset). */
+ * general registers (bit 31: SP or ZR) worth caching for this instruction
+ * and some it overwrites in full. Unknown classes consider every field. */
 static uint32_t rc_reads(uint32_t i)
 {
     uint32_t d = 1u << BITS(i, 4, 0), n = 1u << BITS(i, 9, 5), m = 1u << BITS(i, 20, 16), a = 1u << BITS(i, 14, 10);
@@ -1257,12 +1347,20 @@ static uint32_t rc_reads(uint32_t i)
         if ((i & 0x5FE00000) == 0x5AC00000) return n | d;             /* one source (PAC/AUT read Rd) */
         return n | m;
     }
-    if ((i & 0x3A000000) == 0x38000000 && !(BIT(i, 21) && BITS(i, 11, 10) != 2)) {   /* LDR/STR, not atomics */
-        uint32_t r = n | (BIT(i, 21) ? m : 0);
+    if ((i & 0x3F200C00) == 0x19000000) return BITS(i, 23, 22) ? n : n | d;  /* LDAPUR/STLUR */
+    if ((i & 0x3A000000) == 0x38000000 &&
+        (BIT(i, 24) || !BIT(i, 21) || BITS(i, 11, 10) == 2)) {      /* LDR/STR, not atomics */
+        uint32_t r = n | (!BIT(i, 24) && BIT(i, 21) ? m : 0);         /* bit 21 is part of imm12 otherwise */
         return BIT(i, 26) || BITS(i, 23, 22) ? r : r | d;             /* a store of a general register reads Rt */
     }
-    if ((i & 0x3A000000) == 0x28000000)                               /* LDP/STP */
-        return BIT(i, 22) || BIT(i, 26) ? n : n | d | a;
+    if ((i & 0x3A000000) == 0x28000000) {                             /* LDP/STP */
+        if (BIT(i, 22) || BIT(i, 26)) return n;
+        /* Aligned X-pair spills can read both lanes directly from the
+         * register file. Do not preload or pin GPRs just to repack them. */
+        if (BITS(i, 31, 30) == 2 && BITS(i, 9, 5) == 31 &&
+            (BITS(i, 24, 23) == 1 || !BIT(i, 15))) return n;
+        return n | d | a;
+    }
     if ((i & 0x7C000000) == 0x14000000 || (i & 0xFF000000) == 0x54000000) return 0;   /* B, BL, B.cond */
     if ((i & 0x7C000000) == 0x34000000) return d;                      /* CBZ, CBNZ, TBZ, TBNZ */
     if ((i & 0xFE000000) == 0xD6000000) return n | 1u << 30;            /* BR, BLR, RET (and their PAC forms) */
@@ -1278,6 +1376,13 @@ static uint32_t rc_writes(uint32_t i)
         return d;
     }
     if (op0 == 0x5 || op0 == 0xD) return (i & 0x1FE00000) == 0x1A400000 ? 0 : d;          /* not CCMP */
+    if ((i & 0x3E400000) == 0x28400000)                              /* integer LDP */
+        return d | ((1u << BITS(i, 14, 10)) & 0x7fffffffu);
+    if ((i & 0x3F200C00) == 0x19000000 || (i & 0x3F000000) == 0x39000000 ||
+        (i & 0x3F200000) == 0x38000000 || (i & 0x3F200C00) == 0x38200800) {
+        unsigned opc = BITS(i, 23, 22);
+        return opc && !(opc == 2 && BITS(i, 31, 30) == 3) ? d : 0;   /* integer load, excluding PRFM */
+    }
     if ((i & 0x7C000000) == 0x14000000) return BIT(i, 31) ? 1u << 30 : 0;                    /* BL */
     return 0;
 }
@@ -1390,6 +1495,13 @@ static bool t_addsub_imm(tctx *t, uint32_t i)
         stx(t, rd, d, true);
         return true;
     }
+    if (op && rd == 31) {
+        int slot = t->rc_slot[rn];
+        if (slot < 0) x_alu_mi(&t->b, XCMP, sf, XR(rn), imm);
+        else x_alu_ri(&t->b, XCMP, sf, rc_host[slot], imm);
+        fl_defined(t);
+        return true;
+    }
     int d = rc_dst(t, rd, RAX, false);
     ldx(t, d, rn, sf, true);
     x_alu_ri(&t->b, op ? XSUB : XADD, sf, d, imm);
@@ -1422,6 +1534,12 @@ static bool t_addsub_shift(tctx *t, uint32_t i)
     else {
         ldx(t, RCX, rm, sf, false);
         shift_host(t, RCX, sf, type, amt);
+    }
+    if (op && S && rd == 31) {
+        int n = rc_src(t, RAX, rn, false);
+        x_alu_rr(&t->b, XCMP, sf, n, m);
+        fl_defined(t);
+        return true;
     }
     int d = rc_dst(t, rd, RAX, false);
     ldx(t, d, rn, sf, false);
@@ -1575,7 +1693,7 @@ static bool t_movewide(tctx *t, uint32_t i)
             int d = rc_dst(t, rd, RAX, false);
             x_mov_ri(&t->b, d, val);
             stx(t, rd, d, false);
-        } else if (t->in_eflags && t->dirty && t->live_out[t->idx]) {
+        } else if (t->in_eflags && t->dirty && flags_live(t)) {
             /* NZCV is live in EFLAGS: store the 16 bits and leave the flags
              * (from a register: an imm16 store has a length-changing prefix) */
             x_mov_ri(&t->b, RAX, imm16);
@@ -1814,16 +1932,26 @@ static bool t_csel(tctx *t, uint32_t i)
     unsigned rd = BITS(i, 4, 0), rn = BITS(i, 9, 5), rm = BITS(i, 20, 16), cond = BITS(i, 15, 12), op2 = BITS(i, 11, 10);
     unsigned inv = BIT(i, 30);
     if (BIT(i, 29) || op2 > 1) return false;
+    if (rd == 31) return true;
     if (cond < 14) fl_load(t);
-    /* alternative value (flag-free arithmetic) */
-    ldx(t, RAX, rm, sf, false);
-    if (inv) x_unary(&t->b, XNOT, sf, RAX);
-    if (op2) x_lea(&t->b, sf, RAX, xm(RAX, 1));
-    if (cond >= 14) { ldx(t, RAX, rn, sf, false); stx(t, rd, RAX, false); return true; }
-    ldx(t, RCX, rn, sf, false);
-    x_cmov_rr(&t->b, a64_cond_to_xcc(cond), sf, RAX, RCX);
-    if (!sf) x_mov_rr(&t->b, 0, RAX, RAX);
-    stx(t, rd, RAX, false);
+    int d = rc_dst(t, rd, RAX, false);
+    if (cond >= 14) ldx(t, d, rn, sf, false);
+    else if (rn == 31 && rm == 31 && !inv && op2) {                /* CSET = CSINC ZR,ZR,!cond */
+        x_setcc(&t->b, xcc_not(a64_cond_to_xcc(cond)), d);
+        x_movzx8_rr(&t->b, d, d);
+    } else {
+        /* Both alternatives already zero-extend W results. Neither the
+         * arithmetic nor the selection may disturb a following NZCV use. */
+        ldx(t, d, rm, sf, false);
+        if (inv) x_unary(&t->b, XNOT, sf, d);
+        if (op2) x_lea(&t->b, sf, d, xm(d, 1));
+        int cc = a64_cond_to_xcc(cond);
+        if (rn != 31 && t->rc_slot[rn] < 0 && !(rc_later(t) & 1u << rn))
+            x_cmov_rm(&t->b, cc, sf, d, XR(rn));
+        else
+            x_cmov_rr(&t->b, cc, sf, d, rc_src(t, RCX, rn, false));
+    }
+    stx(t, rd, d, false);
     return true;
 }
 
@@ -1833,21 +1961,25 @@ static bool t_ccmp(tctx *t, uint32_t i)
     unsigned rn = BITS(i, 9, 5), cond = BITS(i, 15, 12), nzcv = BITS(i, 3, 0), rm = BITS(i, 20, 16);
     if (BIT(i, 10) || BIT(i, 4) || !BIT(i, 29)) return false;
     if (cond < 14) fl_load(t);
-    ldx(t, RAX, rn, sf, false);
-    if (!BIT(i, 11)) ldx(t, RCX, rm, sf, false);
+    /* Acquire both operands before the conditional branch: bindings
+     * must be the same at the join even on the immediate-NZCV path. */
+    int n = RAX, m = RCX;
+    if (cmn) ldx(t, RAX, rn, sf, false);
+    else n = rc_src(t, RAX, rn, false);
+    if (!BIT(i, 11)) m = rc_src(t, RCX, rm, false);
     size_t jfalse = 0, jend;
-    if (cond < 14) jfalse = x_jcc32(&t->b, xcc_not(a64_cond_to_xcc(cond)));
-    if (BIT(i, 11)) x_alu_ri(&t->b, cmn ? XADD : XSUB, sf, RAX, (int32_t)rm);
-    else x_alu_rr(&t->b, cmn ? XADD : XSUB, sf, RAX, RCX);
+    if (cond < 14) jfalse = x_jcc8(&t->b, xcc_not(a64_cond_to_xcc(cond)));
+    if (BIT(i, 11)) x_alu_ri(&t->b, cmn ? XADD : XCMP, sf, n, (int32_t)rm);
+    else x_alu_rr(&t->b, cmn ? XADD : XCMP, sf, n, m);
     if (cmn) x_cmc(&t->b);
     if (cond < 14) {
-        jend = x_jmp32(&t->b);
-        x_patch32(&t->b, jfalse, xb_len(&t->b));
+        jend = x_jmp8(&t->b);
+        x_patch8(&t->b, jfalse, xb_len(&t->b));
         uint32_t fl = HAO_FL_BASE | ((nzcv & 8) ? HAO_FL_SF : 0) | ((nzcv & 4) ? HAO_FL_ZF : 0) |
                       ((nzcv & 2) ? 0 : HAO_FL_CF) | ((nzcv & 1) ? HAO_FL_OF : 0);
         x_mov_ri(&t->b, RAX, fl);
         fl_from_eax(t);
-        x_patch32(&t->b, jend, xb_len(&t->b));
+        x_patch8(&t->b, jend, xb_len(&t->b));
     }
     fl_defined(t);
     return true;
@@ -2138,7 +2270,34 @@ static bool t_ldraa(tctx *t, uint32_t i)
     return true;
 }
 
-/* address = base(rn, SP ok) [+ offset] into RAX, returns xmem relative to RAX */
+/* LDAPUR/STLUR and LDTR/STTR use a signed, unscaled imm9 without
+ * writeback. At EL0 the unprivileged forms access the same memory. Strip
+ * the data tag after addition, as ldm/stm do, without modifying the base.
+ * TSO supplies acquire loads. A release store followed by a fence also
+ * orders a subsequent load, without a locked access at an odd address. */
+static bool t_ldst_imm9(tctx *t, uint32_t i, bool ordered)
+{
+    unsigned size = BITS(i, 31, 30), opc = BITS(i, 23, 22), rn = BITS(i, 9, 5), rt = BITS(i, 4, 0);
+    if ((opc == 2 && size == 3) || (opc == 3 && size >= 2)) return false;
+    int bytes = 1 << size;
+    int32_t off = (int32_t)sext(BITS(i, 20, 12), 9);
+    fl_clobber(t);
+    int base = rc_src(t, RAX, rn, true);
+    if (off || base != RAX) x_lea(&t->b, 1, RAX, xm(base, off));
+    x_shift_ri(&t->b, XSHL, 1, RAX, 8);
+    x_shift_ri(&t->b, XSHR, 1, RAX, 8);
+    if (!opc) {
+        x_mov_st(&t->b, bytes, xm(RAX, 0), rc_src(t, RDX, rt, false));
+        if (ordered) x_mfence(&t->b);
+    } else {
+        int d = rc_dst(t, rt, RDX, false);
+        if (opc == 1) x_mov_ld(&t->b, bytes, d, xm(RAX, 0));
+        else x_movs_ld(&t->b, bytes, opc == 2, d, xm(RAX, 0));
+        stx(t, rt, d, false);
+    }
+    return true;
+}
+
 static bool t_ldst_reg(tctx *t, uint32_t i)
 {
     unsigned size = BITS(i, 31, 30), opc = BITS(i, 23, 22), rt = BITS(i, 4, 0), rn = BITS(i, 9, 5);
@@ -2156,8 +2315,8 @@ static bool t_ldst_reg(tctx *t, uint32_t i)
         switch (opc) {
         case 0: kind = 0; break;
         case 1: kind = 1; break;
-        case 2: if (size == 3) /* PRFM/PRFUM: no-op; the writeback forms are UNDEFINED */
-                    return BIT(i, 24) || (!BIT(i, 21) && BITS(i, 11, 10) == 0);
+        case 2: if (size == 3) /* PRFM/PRFUM: ignore hints, but reject invalid extends and writeback */
+                    return BIT(i, 24) || (BIT(i, 21) ? BIT(i, 14) : BITS(i, 11, 10) == 0);
                 kind = 2; break;
         default: if (size >= 2) return false; kind = 3; break;
         }
@@ -2178,13 +2337,22 @@ static bool t_ldst_reg(tctx *t, uint32_t i)
     } else if (BITS(i, 11, 10) == 2) {
         unsigned rm = BITS(i, 20, 16), opt = BITS(i, 15, 13), S = BIT(i, 12);
         if (!(opt & 2)) return false;
-        if (rm == 31) x_mov_ri(&t->b, RCX, 0);
-        else if (opt == 2) x_mov_ld(&t->b, 4, RCX, XR(rm));
-        else if (opt == 6) x_movs_ld(&t->b, 4, 1, RCX, XR(rm));
-        else x_mov_ld(&t->b, 8, RCX, XR(rm));
-        int scale = S ? bytes : 1;
-        if (scale == 16) { x_lea(&t->b, 1, RCX, xmi(XNONE, RCX, 8, 0)); scale = 2; }   /* index * 16, EFLAGS untouched */
-        m = xmi(base, RCX, scale, 0);
+        if (rm == 31) m = xm(base, 0);
+        else {
+            int index = RCX, scale = S ? bytes : 1;
+            if (opt == 2) ldx(t, RCX, rm, 0, false);                /* UXTW */
+            else if (opt == 6) {                                      /* SXTW */
+                int s = t->rc_slot[rm];
+                if (s < 0) x_movs_ld(&t->b, 4, 1, RCX, XR(rm));
+                else { x_movsx_rr(&t->b, 4, 1, RCX, rc_host[s]); ST(st_rc_hits); }
+            } else index = rc_src(t, RCX, rm, false);                 /* LSL/SXTX */
+            if (scale == 16) {                                       /* never shift a cached input in place */
+                x_lea(&t->b, 1, RCX, xmi(XNONE, index, 8, 0));
+                index = RCX;
+                scale = 2;
+            }
+            m = xmi(base, index, scale, 0);
+        }
     } else {
         return false;   /* SIMD encodings of the atomics/LDRAA space: UNDEFINED, helper */
     }
@@ -2276,16 +2444,29 @@ static bool t_ldst_pair(tctx *t, uint32_t i)
     int rb = rc_src(t, RAX, rn, true);
     int32_t base = type == 1 ? 0 : off;
     if (!V && bytes == 8) {
-        if (L && rn == 31 && !(base & 15)) {
-            /* SP already guarantees alignment. Keep the single atomic
-             * 16-byte read, then write its lanes straight to guest state.
-             * No address copy, GPR extraction or high-lane shuffle needed.
-             * Both destinations remain unchanged if the load faults. */
+        bool aligned_sp = rn == 31 && !(base & 15);
+        bool adjacent = rt2 == rt + 1 && rt2 != 31;
+        if (L && aligned_sp) {
+            /* Commit only after the single atomic read. XZR is not SP. */
             x_movdqa_ld(&t->b, 0, xm(rb, base));
-            rc_drop(t, rt);
-            rc_drop(t, rt2);
-            if (rt != 31) x_movq_st(&t->b, XR(rt), 0);
-            if (rt2 != 31) x_sse_rm(&t->b, 0x66, 0x17, 0, 0, XR(rt2)); /* movhpd */
+            if (rt != 31) rc_drop(t, rt);
+            if (rt2 != 31) rc_drop(t, rt2);
+            if (adjacent) x_movdqu_st(&t->b, XR(rt), 0);
+            else {
+                if (rt != 31) x_movq_st(&t->b, XR(rt), 0);
+                if (rt2 != 31) x_sse_rm(&t->b, 0x66, 0x17, 0, 0, XR(rt2)); /* movhpd */
+            }
+        } else if (!L && aligned_sp && (rt == 31 || t->rc_slot[rt] < 0) &&
+                   (rt2 == 31 || t->rc_slot[rt2] < 0)) {
+            /* Stack spills: form the pair directly from the write-through
+             * register file. Keep the GPR path for already cached inputs. */
+            if (adjacent) x_movdqu_ld(&t->b, 0, XR(rt));
+            else {
+                if (rt == 31) x_sse_rr(&t->b, 0x66, 0xEF, 0, 0, 0);  /* pxor */
+                else x_movq_ld(&t->b, 0, XR(rt));                    /* upper half zero */
+                if (rt2 != 31) x_sse_rm(&t->b, 0x66, 0x16, 0, 0, XR(rt2)); /* movhpd */
+            }
+            x_movdqa_st(&t->b, xm(rb, base), 0);
         } else {
             int r1, r2;
             if (L) { r1 = rc_dst(t, rt, RDX, false); r2 = rc_dst(t, rt2, RSI, false); }
@@ -2709,10 +2890,75 @@ static bool t_half_scalar(tctx *t, uint32_t i, uint64_t pc);
 
 static void t_fccmp(tctx *t, uint32_t i, uint64_t pc);
 
+static void vconst(tctx *t, int xmm, uint64_t v, bool both);
+
+/* FMOV, FABS, FNEG and FCSEL act on bits, even for signalling NaNs.
+ * Keep the scalar in the low lane with all other bits zero. No FP
+ * arithmetic or integer flag writes are needed, including for FP16. */
+static bool t_fp_bits(tctx *t, uint32_t i, unsigned type)
+{
+    unsigned rd = BITS(i, 4, 0), rn = BITS(i, 9, 5);
+    if (type == 2) {                                             /* FMOV Xd,Vn.D[1] and reverse */
+        if ((i & 0xFFFEFC00) != 0x9EAE0000) return false;
+        if (BIT(i, 16)) {
+            ldx(t, RAX, rn, 1, false);
+            x_mov_st(&t->b, 8, xm(RBX, CPU_OFF_V(rd) + 8), RAX);
+        } else {
+            x_mov_ld(&t->b, 8, RAX, xm(RBX, CPU_OFF_V(rn) + 8));
+            stx(t, rd, RAX, false);
+        }
+        return true;
+    }
+    int dbl = type == 1, bytes = dbl ? 8 : type == 3 ? 2 : 4;
+    if ((i & 0x7F3EFC00) == 0x1E260000) {                       /* FMOV between GPR and FP */
+        if (bytes != 2 && BIT(i, 31) != (unsigned)dbl) return false;
+        if (!BIT(i, 16)) {
+            x_mov_ld(&t->b, bytes, RAX, VR(rn));
+            stx(t, rd, RAX, false);
+            return true;
+        }
+        if (rn == 31) x_sse_rr(&t->b, 0x66, 0xEF, 0, 0, 0);
+        else if (bytes == 2) {
+            x_mov_ld(&t->b, 2, RAX, XR(rn));
+            x_sse_rr(&t->b, 0x66, 0x6E, 0, 0, RAX);
+        } else if (dbl) x_movq_ld(&t->b, 0, XR(rn));
+        else x_movd_ld(&t->b, 0, XR(rn));
+    } else if ((i & 0xFF201FE0) == 0x1E201000) {                /* FMOV immediate: VFPExpandImm */
+        uint64_t imm8 = BITS(i, 20, 13), sign = imm8 >> 7, b6 = (imm8 >> 6) & 1;
+        unsigned bits = 8 * (unsigned)bytes, shift = bytes == 2 ? 6 : dbl ? 48 : 19;
+        uint64_t exponent = b6 ? (1ull << (bits - 2)) - (1ull << (shift + 6)) : 1ull << (bits - 2);
+        vconst(t, 0, sign << (bits - 1) | exponent | (imm8 & 63) << shift, false);
+    } else if ((i & 0xFF200C00) == 0x1E200C00) {                /* FCSEL */
+        unsigned cond = BITS(i, 15, 12), rm = BITS(i, 20, 16);
+        if (cond < 14) {
+            fl_load(t);
+            x_mov_ld(&t->b, bytes, RAX, VR(rm));
+            x_cmov_rm(&t->b, a64_cond_to_xcc(cond), dbl, RAX, VR(rn));
+            if (bytes == 2) x_movzx16_rr(&t->b, RAX, RAX);
+        } else x_mov_ld(&t->b, bytes, RAX, VR(rn));
+        x_sse_rr(&t->b, 0x66, 0x6E, dbl, 0, RAX);
+    } else if ((i & 0xFF207C00) == 0x1E204000 && BITS(i, 20, 15) <= 2) {
+        unsigned op = BITS(i, 20, 15);
+        if (bytes == 2) {
+            x_mov_ld(&t->b, 2, RAX, VR(rn));
+            x_sse_rr(&t->b, 0x66, 0x6E, 0, 0, RAX);
+        } else fp_load(t, 0, rn, dbl);
+        if (op) {
+            vconst(t, 1, 1ull << (bytes * 8 - 1), false);
+            x_sse_rr(&t->b, 0x66, op == 1 ? 0xDF : 0xEF, 0, 1, 0); /* pandn / pxor */
+            fp_store(t, rd, 1);
+            return true;
+        }
+    } else return false;
+    fp_store(t, rd, 0);
+    return true;
+}
+
 static bool t_fp(tctx *t, uint32_t i, uint64_t pc)
 {
     if (t_tail_conversion(t, i, pc)) return true;
     unsigned type = BITS(i, 23, 22), rd = BITS(i, 4, 0), rn = BITS(i, 9, 5), rm = BITS(i, 20, 16);
+    if (t_fp_bits(t, i, type)) return true;
     if (BIT(i, 31) && (i & 0x5F20FC00) != 0x1E200000) return false;
     if (type == 3) return t_half_scalar(t, i, pc);
     if (type > 1) return false;
@@ -2731,7 +2977,7 @@ static bool t_fp(tctx *t, uint32_t i, uint64_t pc)
         static const uint8_t ops[4] = {0x59, 0x5E, 0x58, 0x5C};
         unsigned op = BITS(i, 15, 12);
         if (op >= 4 && op <= 7) { fp_maxmin(t, i, pc); return true; }
-        if (op == 8 && !dbl) { t_scalar_indexed_mul(t, i, pc, 0, 0); return true; }
+        if (op == 8) { t_scalar_indexed_mul(t, i, pc, dbl, 0); return true; }
         if (op > 3) return false;
         size_t decline[2];
         unsigned nd = fp_begin_checked(t, dbl, rn, (int)rm, i, decline);
@@ -2744,26 +2990,6 @@ static bool t_fp(tctx *t, uint32_t i, uint64_t pc)
     if ((i & 0xFF207C00) == 0x1E204000) {            /* 1-source */
         unsigned op = BITS(i, 20, 15);
         switch (op) {
-        case 0:  /* FMOV */
-            fp_load(t, 0, rn, dbl); fp_store(t, rd, 0); return true;
-        case 1: case 2: { /* FABS / FNEG via GPR, flag-free (btr/btc would clobber) */
-            x_mov_ld(&t->b, dbl ? 8 : 4, RAX, VR(rn));
-            x_mov_ri(&t->b, RCX, dbl ? 0x8000000000000000ull : 0x80000000ull);
-            if (op == 1) {
-                x_unary(&t->b, XNOT, 1, RCX);
-                /* and/xor clobber flags: do it in xmm instead */
-                x_sse_rr(&t->b, 0x66, 0x6E, 1, 0, RAX);           /* movq xmm0, rax */
-                x_sse_rr(&t->b, 0x66, 0x6E, 1, 1, RCX);           /* movq xmm1, rcx */
-                x_sse_rr(&t->b, 0x66, 0x54, 0, 0, 1);             /* andpd */
-            } else {
-                x_sse_rr(&t->b, 0x66, 0x6E, 1, 0, RAX);
-                x_sse_rr(&t->b, 0x66, 0x6E, 1, 1, RCX);
-                x_sse_rr(&t->b, 0x66, 0x57, 0, 0, 1);             /* xorpd */
-            }
-            if (!dbl) { x_sse_rr(&t->b, 0x66, 0x7E, 0, 0, RAX); x_sse_rr(&t->b, 0x66, 0x6E, 0, 0, RAX); } /* zero bits 32..63 */
-            fp_store(t, rd, 0);
-            return true;
-        }
         case 3: { /* FSQRT */
             size_t decline[2];
             unsigned nd = fp_begin_checked(t, dbl, rn, -1, i, decline);
@@ -2819,18 +3045,6 @@ static bool t_fp(tctx *t, uint32_t i, uint64_t pc)
         x_patch32(&t->b, done, xb_len(&t->b));
         return true;
     }
-    if ((i & 0xFF200C00) == 0x1E200C00) {            /* FCSEL */
-        unsigned cond = BITS(i, 15, 12);
-        if (cond < 14) fl_load(t);
-        x_mov_ld(&t->b, dbl ? 8 : 4, RAX, VR(rm));
-        x_mov_ld(&t->b, dbl ? 8 : 4, RCX, VR(rn));
-        if (cond < 14) x_cmov_rr(&t->b, a64_cond_to_xcc(cond), 1, RAX, RCX);
-        else x_mov_rr(&t->b, 1, RAX, RCX);
-        x_mov_st(&t->b, 8, VR(rd), RAX);
-        x_mov_mi(&t->b, 8, xm(RBX, CPU_OFF_V(rd) + 8), 0);
-        if (!dbl) x_mov_mi(&t->b, 4, xm(RBX, CPU_OFF_V(rd) + 4), 0);
-        return true;
-    }
     if ((i & 0x7F3FFC00) == 0x1E220000) {            /* SCVTF (scalar, integer) */
         int sf = BIT(i, 31);
         if (rn == 31) x_mov_ri(&t->b, RAX, 0);
@@ -2867,30 +3081,6 @@ static bool t_fp(tctx *t, uint32_t i, uint64_t pc)
     }
     if ((i & 0x7F3EFC00) == 0x1E380000) {            /* FCVTZS / FCVTZU (scalar, integer) */
         fp_to_int_z(t, i, pc);
-        return true;
-    }
-    if ((i & 0xFF201FE0) == 0x1E201000) {            /* FMOV (scalar, immediate): VFPExpandImm */
-        uint64_t imm8 = BITS(i, 20, 13), sgn = imm8 >> 7, b6 = (imm8 >> 6) & 1, frac = imm8 & 0x3f;
-        uint64_t v = dbl ? sgn << 63 | (uint64_t)!b6 << 62 | (b6 ? 0xffull : 0) << 54 | frac << 48
-                         : sgn << 31 | (uint64_t)!b6 << 30 | (b6 ? 0x1full : 0) << 25 | frac << 19;
-        x_mov_ri(&t->b, RAX, v);
-        x_mov_st(&t->b, 8, VR(rd), RAX);
-        x_mov_mi(&t->b, 8, xm(RBX, CPU_OFF_V(rd) + 8), 0);
-        return true;
-    }
-    if ((i & 0x7F3FFC00) == 0x1E260000) {            /* FMOV Rd, Fn */
-        int sf = BIT(i, 31);
-        if ((sf != 0) != (dbl != 0)) return false;
-        x_mov_ld(&t->b, dbl ? 8 : 4, RAX, VR(rn));
-        stx(t, rd, RAX, false);
-        return true;
-    }
-    if ((i & 0x7F3FFC00) == 0x1E270000) {            /* FMOV Fd, Rn */
-        int sf = BIT(i, 31);
-        if ((sf != 0) != (dbl != 0)) return false;
-        ldx(t, RAX, rn, sf, false);
-        x_mov_st(&t->b, 8, VR(rd), RAX);
-        x_mov_mi(&t->b, 8, xm(RBX, CPU_OFF_V(rd) + 8), 0);
         return true;
     }
     return false;
@@ -3725,7 +3915,7 @@ static size_t jrcxnz32(tctx *t)
  * and loaded back after; the path that did not call keeps EFLAGS as it was. */
 static void helper_keep_flags(tctx *t, uint32_t insn, uint64_t pc)
 {
-    bool keep = t->in_eflags && t->live_out[t->idx], dirty = t->dirty;
+    bool keep = t->in_eflags && flags_live(t), dirty = t->dirty;
     helper(t, insn, pc, true);
     if (!t->dry) st_helper--;                                    /* counted as native */
     if (keep) { x_mov_ld(&t->b, 2, RAX, FLAGS); fl_from_eax(t); }
@@ -5252,8 +5442,9 @@ static void t_scalar_indexed_mul(tctx *t, uint32_t i, uint64_t pc, int dbl, int 
     }
     x_sse_rr(&t->b, 0x66, 0xD7, 0, RCX, 4);
     size_t restore = jrcxnz32(t);
-    if ((i & 0xFFE0FC00) == 0x1E208800) {
-        vconst(t, 2, 0x80000000, false); P(0xEF, 0, 2);           /* FNMUL: negate after rounding */
+    if ((i & 0xFFA0FC00) == 0x1E208800) {
+        vconst(t, 2, dbl ? 0x8000000000000000ull : 0x80000000u, false);
+        P(0xEF, 0, 2);                                          /* FNMUL: negate after rounding */
     }
     fp_store(t, rd, 0);                                         /* scalar loads cleared inactive lanes */
     size_t done = x_jmp32(&t->b);
@@ -5327,10 +5518,10 @@ static bool t_simd_scalar(tctx *t, uint32_t i, uint64_t pc)
  * and rebinding are seen as the stub would see them) and then calls the fused stub (build_stubs) instead
  * of chaining to the stub's block: no block of its own, no jump-cache miss for a native callee, and the
  * return comes back here, to a chained exit to the return address, instead of through the jump cache.
- * The callee is classified exactly as before: a native target only through the native-target cache
- * (generation-checked, runtime.c) and the same call (hao_native_from_code's), with the same plan, argument
- * preparation, NATIVE guard and per-call checks; guest code, traps and unclassified targets by the
- * probe stub. The decision uses only the guest's code and its image's ranges (immutable while the image
+ * The callee is classified at runtime: a settled native target or an Objective-C send uses
+ * hao_native_from_code's NATIVE guard and per-call checks. Other traps return to the dispatcher.
+ * Guest code and unclassified targets take the probe stub. The decision to fuse uses only the guest's
+ * code and its image's ranges (immutable while the image
  * is loaded), so hao_jit_locate's re-emission and an AOT cache make the same choice, and the slot is
  * addressed from the image base (position independent). Code that does not run from an image (generated
  * code, hao_jit_exec_code) is not fused.
@@ -5354,7 +5545,6 @@ static bool import_stub_slot(const tctx *t, uint64_t target, uint64_t *slot, boo
     return !(*slot & 7) && end && *slot + 8 <= end;
 }
 
-_Static_assert(CPU_OFF_RT_FUSED >= 128, "call [rbx+disp32] is 6 bytes, as call rel32 + nop (t_bl_import)");
 static bool t_bl_import(tctx *t, uint64_t pc, uint64_t target)
 {
     uint64_t slot;
@@ -5369,18 +5559,7 @@ static bool t_bl_import(tctx *t, uint64_t pc, uint64_t target)
     if (auth) stx(t, 17, RCX, false);
     stx(t, 16, RAX, false);
     x_mov_st(&t->b, 8, xm(RBX, CPU_OFF_PC), RAX);   /* the branch target, before any host code outside the block runs */
-    /* JIT code calls the stub directly (it lies in the same arena: rel32 reaches it), padded to the
-     * length of the call through hao_cpu that AOT code makes, so hao_jit_locate's re-emission, which
-     * makes the latter, measures the same layout */
-    if (t->wknown) {
-        intptr_t rel = (intptr_t)fused_stub - ((intptr_t)t->b.p + t->wdelta + 5);
-        xb_u8(&t->b, 0xE8);   /* call rel32 */
-        xb_u32(&t->b, (uint32_t)(int32_t)rel);
-        x_nop(&t->b);
-    } else x_call_m(&t->b, xm(RBX, CPU_OFF_RT_FUSED));
-    /* back from a native call that returned to pc + 4: the guest stands there (hao_jit_locate, signals) */
-    if (t->rec_off) { t->rec_off[t->idx + 1] = (uint32_t)xb_len(&t->b); t->rec_fl[t->idx + 1] = false; t->nrec = t->idx + 2; }
-    exit_direct(t, pc + 4);
+    exit_native_call(t, pc + 4, fused_stub);
     return true;
 }
 
@@ -5396,6 +5575,64 @@ static bool cached_test_pair(uint32_t first, uint32_t second)
            (first & 31) == (second & 31);
 }
 
+/* Keep up to four live inputs across conditional self-edges in
+ * immutable images. Leave two slots for temporaries. The oracle must
+ * still see each iteration, as must unchained dispatcher diagnostics. */
+static void loop_begin(tctx *t, uint32_t inputs)
+{
+    t->loop_regs = t->loop_pin = 0;
+    if (t->n < 2 || !t->im || (!t->pic && hao_opt.no_chain) || jit_disabled_native) return;
+    uint32_t i = t->insns[t->n - 1];
+    int64_t delta;
+    if ((i & 0xFF000000) == 0x54000000 || (i & 0x7E000000) == 0x34000000)
+        delta = sext(BITS(i, 23, 5), 19);
+    else if ((i & 0x7E000000) == 0x36000000)
+        delta = sext(BITS(i, 18, 5), 14);
+    else return;
+    if (delta != 1 - t->n) return;
+    inputs &= 0x7fffffffu;
+    for (int s = 0; inputs && s < RC_SLOTS - 2; s++, inputs &= inputs - 1) {
+        unsigned r = (unsigned)__builtin_ctz(inputs);
+        t->loop_regs |= 1u << r;
+        t->loop_pin |= 1u << s;
+        x_mov_ld(&t->b, 8, rc_host[s], XR(r));
+        rc_bind(t, s, r);
+    }
+    t->loop_body = xb_len(&t->b);
+}
+
+/* A helper, partial write or uncached translator may have dropped a
+ * binding. Take the ordinary exit if any input must be reloaded. */
+static bool loop_ready(const tctx *t)
+{
+    uint32_t regs = t->loop_regs;
+    if (!regs) return false;
+    for (int s = 0; regs; s++, regs &= regs - 1)
+        if (t->rc_slot[__builtin_ctz(regs)] != s) return false;
+    return true;
+}
+
+static void exit_cond(tctx *t, int cc, uint64_t target, uint64_t fall)
+{
+    if (target == t->pc && loop_ready(t)) {
+        if (t->in_eflags && t->dirty && exit_live(t, target)) fl_materialize(t);
+        if (xb_len(&t->b) - t->loop_body <= 126)
+            x_patch8(&t->b, x_jcc8(&t->b, cc), t->loop_body);
+        else
+            x_patch32(&t->b, x_jcc32(&t->b, cc), t->loop_body);
+        ST(st_local_loops);
+        exit_direct(t, fall);
+        return;
+    }
+    /* A single exit, including the flags save, fits a short branch. */
+    size_t j = x_jcc8(&t->b, cc);
+    bool dirty = t->dirty;
+    exit_direct(t, fall);
+    t->dirty = dirty;
+    x_patch8(&t->b, j, xb_len(&t->b));
+    exit_direct(t, target);
+}
+
 static int translate_insn(tctx *t, uint32_t i, uint64_t pc)
 {
     bool ok = false;
@@ -5406,7 +5643,7 @@ static int translate_insn(tctx *t, uint32_t i, uint64_t pc)
      * and the control flow below. The others (system, FP and SIMD) read and
      * write hao_cpu.x directly. */
     t->rc_on = false;
-    t->rc_pin = 0;
+    t->rc_pin = t->loop_pin;
     if (!jit_disabled_native) switch (BITS(i, 28, 25)) {
     case 0x8: case 0x9:
         t->rc_on = true;
@@ -5434,7 +5671,9 @@ static int translate_insn(tctx *t, uint32_t i, uint64_t pc)
         break;
     case 0x4: case 0x6: case 0xC: case 0xE:
         t->rc_on = true;
-        if ((i & 0x3A000000) == 0x38000000) ok = t_ldst_reg(t, i);
+        if ((i & 0x3F200C00) == 0x19000000) ok = t_ldst_imm9(t, i, true);
+        else if ((i & 0x3F200C00) == 0x38000800) ok = t_ldst_imm9(t, i, false);
+        else if ((i & 0x3A000000) == 0x38000000) ok = t_ldst_reg(t, i);
         else if ((i & 0x3A000000) == 0x28000000) ok = t_ldst_pair(t, i);
         else if ((i & 0x3B000000) == 0x18000000) ok = t_ldr_lit(t, i, pc);
         else if ((i & 0x3F000000) == 0x08000000) ok = t_ordered(t, i);
@@ -5465,32 +5704,37 @@ static int translate_insn(tctx *t, uint32_t i, uint64_t pc)
     }
     if ((i & 0x7E000000) == 0x34000000) {                       /* CBZ / CBNZ: jrcxz keeps flags */
         uint64_t target = pc + (uint64_t)(sext(BITS(i, 23, 5), 19) * 4);
-        ldx(t, RCX, BITS(i, 4, 0), BIT(i, 31), false);
-        if (t->idx + 1 < t->n && cached_test_pair(i, t->insns[t->idx + 1])) {
+        unsigned r = BITS(i, 4, 0);
+        bool cbnz = BIT(i, 24);
+        bool pair = t->idx + 1 < t->n && cached_test_pair(i, t->insns[t->idx + 1]);
+        if (pair) {
+            ldx(t, RCX, r, BIT(i, 31), false);
             size_t zero = x_jrcxz8(&t->b);
-            size_t next = x_jmp32(&t->b);
+            size_t next = x_jmp8(&t->b);
             x_patch8(&t->b, zero, xb_len(&t->b));
-            bool saved_in = t->in_eflags, saved_dirty = t->dirty;
+            bool dirty = t->dirty;
             exit_direct(t, target);
-            t->in_eflags = saved_in; t->dirty = saved_dirty;
-            x_patch32(&t->b, next, xb_len(&t->b));
+            t->dirty = dirty;
+            x_patch8(&t->b, next, xb_len(&t->b));
             ST(st_native); ST(st_cached_tests);
             return 0;
         }
-        size_t jz = x_jrcxz8(&t->b);
-        size_t skip = x_jmp8(&t->b);         /* rcx != 0 */
-        size_t zero = xb_len(&t->b);
-        /* layout: [jrcxz Z][jmp NZ] Z: jmp to (cbz ? taken : fall) ; NZ: (cbz ? fall : taken) */
-        x_patch8(&t->b, jz, zero);
-        size_t zj = x_jmp32(&t->b);
-        x_patch8(&t->b, skip, xb_len(&t->b));
-        bool cbnz = BIT(i, 24);
-        /* NZ path; each exit saves NZCV if its target needs it */
-        bool saved_in = t->in_eflags, saved_dirty = t->dirty;
-        exit_direct(t, cbnz ? target : pc + 4);
-        t->in_eflags = saved_in; t->dirty = saved_dirty;
-        x_patch32(&t->b, zj, xb_len(&t->b));
-        exit_direct(t, cbnz ? pc + 4 : target);
+        if (t->dirty && !t->loop_pin) {
+            /* Preserve NZCV across the test. */
+            ldx(t, RCX, r, BIT(i, 31), false);
+            size_t zero = x_jrcxz8(&t->b);
+            bool dirty = t->dirty;
+            exit_direct(t, cbnz ? target : pc + 4);
+            t->dirty = dirty;
+            x_patch8(&t->b, zero, xb_len(&t->b));
+            exit_direct(t, cbnz ? pc + 4 : target);
+        } else {
+            fl_materialize(t);
+            t->in_eflags = false;
+            int reg = rc_src(t, RCX, r, false);
+            x_test_rr(&t->b, BIT(i, 31), reg, reg);
+            exit_cond(t, cbnz ? XCC_NE : XCC_E, target, pc + 4);
+        }
         ST(st_native);
         return 1;
     }
@@ -5499,18 +5743,14 @@ static int translate_insn(tctx *t, uint32_t i, uint64_t pc)
         unsigned bit = BIT(i, 31) << 5 | BITS(i, 23, 19);
         if (t->in_eflags && t->dirty && (exit_live(t, pc + 4) || exit_live(t, target))) fl_materialize(t);
         t->in_eflags = t->dirty = false;                        /* the test below replaces EFLAGS */
-        int test_reg = RCX;
-        if (t->idx > 0 && cached_test_pair(t->insns[t->idx - 1], i))
-            test_reg = rc_src(t, RCX, BITS(i, 4, 0), false);
+        unsigned r = BITS(i, 4, 0);
+        if (r == 31) exit_direct(t, BIT(i, 24) ? pc + 4 : target);
         else {
-            x_mov_ld(&t->b, 1, RCX, xm(RBX, CPU_OFF_X(BITS(i, 4, 0)) + (int32_t)(bit / 8)));
-            if (BITS(i, 4, 0) == 31) x_mov_ri(&t->b, RCX, 0);
+            if (bit < 32 && t->rc_slot[r] >= 0)
+                x_test_ri(&t->b, 0, rc_host[t->rc_slot[r]], (int32_t)(1u << bit));
+            else x_test_mi8(&t->b, xm(RBX, CPU_OFF_X(r) + (int32_t)(bit / 8)), 1u << (bit % 8));
+            exit_cond(t, BIT(i, 24) ? XCC_NE : XCC_E, target, pc + 4);
         }
-        x_test_ri(&t->b, 0, test_reg, 1 << (bit % 8));
-        size_t j = x_jcc32(&t->b, BIT(i, 24) ? XCC_NE : XCC_E);
-        exit_direct(t, pc + 4);
-        x_patch32(&t->b, j, xb_len(&t->b));
-        exit_direct(t, target);
         ST(st_native);
         return 1;
     }
@@ -5519,12 +5759,7 @@ static int translate_insn(tctx *t, uint32_t i, uint64_t pc)
         unsigned cond = BITS(i, 3, 0);
         if (cond >= 14) { exit_direct(t, target); ST(st_native); return 1; }
         fl_load(t);
-        size_t j = x_jcc32(&t->b, a64_cond_to_xcc(cond));
-        bool saved_in = t->in_eflags, saved_dirty = t->dirty;
-        exit_direct(t, pc + 4);
-        t->in_eflags = saved_in; t->dirty = saved_dirty;
-        x_patch32(&t->b, j, xb_len(&t->b));
-        exit_direct(t, target);
+        exit_cond(t, a64_cond_to_xcc(cond), target, pc + 4);
         ST(st_native);
         return 1;
     }
@@ -5540,12 +5775,18 @@ static int translate_insn(tctx *t, uint32_t i, uint64_t pc)
             return 1;
         }
     }
-    if ((i & 0xFFE0001F) == 0xD4000001) {                       /* SVC */
+    /* A synchronous exception is a terminal exit. Only SVC resumes at
+     * the following instruction. Preserve the exact trap PC and imm16
+     * without a helper call or an unreachable indirect branch. */
+    uint32_t trap = i & 0xFFE0001Fu;
+    if (trap == 0xD4000001 || (!jit_disabled_native && (trap == 0xD4200000 || trap == 0xD4400000 || !i))) {
+        int reason = trap == 0xD4000001 ? HAO_EXIT_SVC : trap == 0xD4200000 ? HAO_EXIT_BRK :
+                     trap == 0xD4400000 ? HAO_EXIT_HLT : HAO_EXIT_UDF;
         fl_materialize(t);
-        gaddr(t, RAX, pc + 4);
+        gaddr(t, RAX, reason == HAO_EXIT_SVC ? pc + 4 : pc);
         x_mov_st(&t->b, 8, xm(RBX, CPU_OFF_PC), RAX);
         x_mov_mi(&t->b, 4, xm(RBX, CPU_OFF_EXITI), (int32_t)BITS(i, 20, 5));
-        exit_with(t, HAO_EXIT_SVC);
+        exit_with(t, reason);
         ST(st_native);
         return 1;
     }
@@ -5573,7 +5814,7 @@ static int fetch_block(uint64_t pc, hao_image *im, uint32_t *insns)
             /* Look ahead only inside immutable image code, with room for
              * the second instruction and with the same boundary check. */
             uint64_t next = a + 4;
-            if (im && n < MAX_BLOCK_INSNS && im_has_code(im, next)) {
+            if (im && n < MAX_BLOCK_INSNS && (insns[n - 1] & 0xffffffe0u) == 0xb4000040u && im_has_code(im, next)) {
                 uint32_t second;
                 memcpy(&second, hao_code_ptr_im(im, next), 4);
                 if (cached_test_pair(insns[n - 1], second)) insns[n++] = second;
@@ -5588,32 +5829,33 @@ static int fetch_block(uint64_t pc, hao_image *im, uint32_t *insns)
 static void emit_block(tctx *t, uint64_t pc, const uint32_t *insns, int n)
 {
     if (!t->dry || !t->im) t->im = t->win ? NULL : hao_image_for_code(pc);   /* hao_jit_locate passes it */
-    bool live = n > 0 ? block_end_live(t, pc, insns, n) : true;   /* n == 0: the image was released under the fetch */
-    for (int k = n - 1; k >= 0; k--) {
-        t->live_out[k] = live;
-        int e = flag_effect(insns[k]);
-        if (e & FL_WRITE) live = false;
-        if (e & FL_READ) live = true;
-    }
+    t->pc = pc;
     t->in_eflags = t->dirty = false;
     t->vfp_consts = false;
     t->insns = insns;
     t->n = n;
     t->skip = 0;
-    /* the register cache starts empty; what each instruction leaves live */
+    /* One backward pass for both liveness calculations. */
+    uint8_t live = FL_AT_EXIT;
     uint32_t rlive = 0;
     for (int k = n - 1; k >= 0; k--) {
+        t->live_out[k] = live;
+        int e = flag_effect(insns[k]);
+        if (e & FL_WRITE) live = false;
+        if (e & FL_READ) live = true;
         t->rc_live[k] = rlive;
         t->rc_kill[k] = rc_writes(insns[k]);
         rlive = rc_reads(insns[k]) | (rlive & ~t->rc_kill[k]);
     }
     t->rc_tick = 0;
     rc_reset(t);
+    size_t start = xb_len(&t->b);
+    loop_begin(t, rlive);
     t->nlits = 0;
     int k;
     for (k = 0; k < n; k++) {
         t->idx = k;
-        if (t->rec_off) { t->rec_off[k] = (uint32_t)xb_len(&t->b); t->rec_fl[k] = t->in_eflags && t->dirty; t->nrec = k + 1; }
+        if (t->rec_off) { t->rec_off[k] = (uint32_t)(k ? xb_len(&t->b) : start); t->rec_fl[k] = t->in_eflags && t->dirty; t->nrec = k + 1; }
         if (t->skip) { t->skip--; ST(st_native); ST(st_fused); continue; }   /* folded into an earlier instruction */
         if (translate_insn(t, insns[k], pc + 4u * (unsigned)k)) break;
     }
@@ -5629,12 +5871,13 @@ static void emit_block(tctx *t, uint64_t pc, const uint32_t *insns, int n)
     st_insns += (uint64_t)n;
 }
 
+#ifndef HAO_JIT_EMIT_TEST
 /* jit_lock held. NULL when the block cannot be translated (code cache or
  * table full, or its translation overflowed): the caller interprets it.
  *
  * One W^X write (jit.c, above) costs a mapping and its removal, so a burst
  * is written in one: the block at pc, then up to BURST - 1 blocks its
- * direct branches reach in the same image (breadth first, not yet
+ * direct branches or call continuations reach in the same image (breadth first, not yet
  * translated), as the AOT writer would make them. The burst's direct exits
  * to translated code are chained before it is published. Blocks of guest
  * memory outside its images (the guest's own generated code) are never
@@ -5722,26 +5965,21 @@ static inline void closure_drain_noted(void)
 #define BURST_LINKS 128
 typedef struct { uint64_t pc; uint8_t *code; } burst_blk;
 
-/* jit_lock held: emit the block at p into the write mapping at w (base_slot: the image's base slot as
- * seen there, when it has one), recording its direct exits in links. 0 and *len, or 1 when it did not fit
+/* jit_lock held: emit the block at p into the write mapping at w,
+ * recording direct exits in links. 0 and *len, or 1 when it did not fit
  * and 2 when it overflowed otherwise. Not inlined: its context and instructions stay out of translate's
  * frame, which runs deep in native stacks (guest/faultstack). */
-__attribute__((noinline)) static int burst_emit(uint64_t p, hao_image *im, uint8_t *w, uint8_t *base_slot, size_t room,
-                                                struct aot_link *links, int *nlinks, size_t *len, intptr_t wdelta)
+__attribute__((noinline)) static int burst_emit(uint64_t p, hao_image *im, uint8_t *w, size_t room,
+                                                struct aot_link *links, int *nlinks, size_t *len, intptr_t wdelta,
+                                                uint64_t *continuation)
 {
     uint32_t insns[MAX_BLOCK_INSNS];
     int n = fetch_block(p, im, insns);
     tctx t;
     memset(&t, 0, sizeof t);
     t.cpu = jit_cpu;
-    if (im) {
-        /* written through the W^X write mapping: the base slot is addressed rip-relative, at the same distance */
-        t.base = im->base;
-        t.base_slot = base_slot;
-    }
     t.links = links;
     t.caplinks = BURST_LINKS;
-    t.wknown = true;
     t.wdelta = wdelta;
     xb_init(&t.b, w, room);
     emit_block(&t, p, insns, n);
@@ -5753,6 +5991,14 @@ __attribute__((noinline)) static int burst_emit(uint64_t p, hao_image *im, uint8
     }
     *nlinks = t.nlinks;
     *len = xb_len(&t.b);
+    /* A non-fused BL links to its callee only. Its return PC is also
+     * likely to run, often in a long sequence of Swift calls. Enqueue it
+     * like the AOT walk does. Never chain a call directly to its return. */
+    *continuation = 0;
+    if (im && n && (insns[n - 1] & 0xfc000000u) == 0x94000000u) {
+        uint64_t next = p + 4u * (unsigned)n;
+        if (!t.nlinks || links[t.nlinks - 1].target != next) *continuation = next;
+    }
     for (int k = 0; k < t.nlits; k++)   /* the block is committed: its caller writes nothing else there */
         if (t.lits[k].guest & 1) closure_note(w + wdelta + t.lits[k].lit, t.lits[k].guest & ~1ull);
     return 0;
@@ -5784,13 +6030,6 @@ static void *translate(uint64_t pc)
     if (__atomic_load_n(&cache_full, __ATOMIC_ACQUIRE)) return NULL;
     if (table_used >= TABLE_MAX) { cache_exhausted(); return NULL; }
     hao_image *im = hao_image_for_code(pc);
-    if (im && !im->jit_slot) {
-        /* fill and claim the slot before publishing it (see jit_lock) */
-        uint8_t *slot = cache_alloc(16);
-        if (!slot) { cache_exhausted(); return NULL; }
-        if (!hao_wx_write(slot, &im->base, 8)) return NULL;   /* frozen: interpreted */
-        __atomic_store_n(&im->jit_slot, slot, __ATOMIC_RELEASE);
-    }
     size_t avail;
     uint8_t *start = block_open(&avail);
     if (!start) { cache_exhausted(); return NULL; }
@@ -5812,7 +6051,9 @@ static void *translate(uint64_t pc)
         size_t left = (size_t)(start + room - cur), broom = left < MAX_BLOCK_BYTES ? left : MAX_BLOCK_BYTES;
         if (made && broom < MAX_BLOCK_BYTES) break;
         size_t len;
-        int nl, r = burst_emit(p, im, w + (cur - start), w + ((uint8_t *)(im ? im->jit_slot : NULL) - start), broom, links, &nl, &len, (intptr_t)start - (intptr_t)w);
+        uint64_t continuation;
+        int nl, r = burst_emit(p, im, w + (cur - start), broom, links, &nl, &len, (intptr_t)start - (intptr_t)w,
+                               &continuation);
         if (r) {
             if (made) break;   /* the burst ends before it */
             hao_wx_end(&win, 0);
@@ -5832,6 +6073,7 @@ static void *translate(uint64_t pc)
             exits[nexit++].target = links[k].target;
             if (qn < BURST * BURST_LINKS + 1) queue[qn++] = links[k].target;
         }
+        if (continuation && qn < BURST * BURST_LINKS + 1) queue[qn++] = continuation;
     }
     /* direct exits to translated code: chained now (the dispatcher would, one write each) */
     for (unsigned k = 0; k < nexit && !hao_opt.no_chain; k++) {
@@ -5944,7 +6186,6 @@ static void *mapped_take(uint64_t pc)
 }
 
 static bool aot_lazy_locate(uint64_t a, uint64_t *code, uint64_t *pc);
-static uint64_t aot_cpu_at(const hao_image *im, uint64_t code);
 
 /* xhost (when not NULL): the register cache at a (jit.c rc_note), all -1 if
  * not located; at_start: a is where the instruction's code begins, nothing
@@ -5981,12 +6222,10 @@ static bool locate(uint64_t a, uint64_t *guest_pc, bool *flags_in_host, int8_t *
     tctx t;
     memset(&t, 0, sizeof t);
     t.dry = true;
-    t.cpu = aot_cpu_at(im, code);
+    emission_profile(&t, im, code);
     t.im = im;
     t.rec_off = off;
     t.rec_fl = fl;
-    t.base = im->base;
-    t.base_slot = im->jit_slot;
     int8_t map[32];
     t.loc_map = xhost ? map : NULL;
     t.loc_rel = a - code;
@@ -6465,15 +6704,6 @@ static void aot_publish(hao_image *im, uint8_t *code, uint64_t size, uint64_t cp
     __atomic_store_n(&im->aot, code, __ATOMIC_RELEASE);
 }
 
-/* The profile the block at host address code was emitted under: its
- * cache's, for a block of im's AOT cache, else the JIT's. Lock-free. */
-static uint64_t aot_cpu_at(const hao_image *im, uint64_t code)
-{
-    const uint8_t *a = im ? __atomic_load_n(&im->aot, __ATOMIC_ACQUIRE) : NULL;
-    if (a && code >= (uint64_t)(uintptr_t)a && code - (uint64_t)(uintptr_t)a < im->aot_size) return im->aot_cpu;
-    return jit_cpu;
-}
-
 /* (jit_lock held) Write the literals of blob v that lie in [a, e) of its code (aot.h) through w, the
  * write view of x = its copy of code + a: the guest function's Swift entry when it has one, else its
  * address, noted for closure_drain */
@@ -6533,7 +6763,6 @@ static bool aot_install(hao_image *im, const hao_aot_view *v, char *why, size_t 
             hao_wx_end(&win, (size_t)len);
             off += len;
         }
-        __atomic_store_n(&im->jit_slot, code, __ATOMIC_RELEASE);
         /* the profile before any block is visible: a block run and faulted in
          * before it was published would be re-emitted under the JIT's */
         aot_publish(im, code, cs, v->hdr->cpu_profile);
@@ -6629,7 +6858,6 @@ static bool aot_lazy_install(hao_image *im, const hao_aot_view *v, const uint8_t
     if (code) {
         hao_wx_write(code, &im->base, 8);  /* the base slot (not frozen) */
         z->dst = code;
-        __atomic_store_n(&im->jit_slot, code, __ATOMIC_RELEASE);
         aot_publish(im, code, z->cs, v->hdr->cpu_profile);
         lazy_recs[i] = z;
         __atomic_store_n(&lazy_n, i + 1, __ATOMIC_RELEASE);
@@ -7833,6 +8061,8 @@ void hao_aot_note_jit_block(hao_image *im, uint64_t pc)
     close(fd);
 }
 
+#endif /* !HAO_JIT_EMIT_TEST */
+
 /* ------------------------------------------------------------- glue */
 
 /* Nonzero when the CPU and OS enable AVX state (CPUID.1:ECX AVX and OSXSAVE,
@@ -7905,7 +8135,9 @@ static void stub_unwind_register(uint8_t *eh, size_t size, uint64_t begin, uint6
     memcpy(p + 16, &len, 8);
     p[24] = 0;                                /* augmentation data length */
     memcpy(p + 25, ins, ni);
+#ifndef HAO_JIT_EMIT_TEST
     __register_frame(fde);
+#endif
 }
 
 static void build_stubs(void)
@@ -7926,6 +8158,14 @@ static void build_stubs(void)
     if (hao_vzeroupper) x_vzeroupper(&b);   /* a native caller's uppers are dead here (SysV) */
     x_jmp_r(&b, RSI);
     while (xb_len(&b) & 15) x_int3(&b);
+    /* A JIT block has published cpu.pc before leaving its recoverable
+     * range. For native returns RCX holds the JMP address. Its patch
+     * field follows the opcode. Other direct exits pass the field. */
+    return_branch_stub = b.p;
+    x_alu_ri(&b, XADD, 1, RCX, 1);
+    branch_stub = b.p;
+    x_mov_st(&b, 8, xm(RBX, CPU_OFF_SCRATCH0), RCX);
+    x_mov_ri(&b, RAX, HAO_EXIT_BRANCH);
     exit_stub = b.p;
     x_alu_ri(&b, XADD, 1, RSP, 8);
     x_pop_r(&b, R15); x_pop_r(&b, R14); x_pop_r(&b, R13); x_pop_r(&b, R12); x_pop_r(&b, RBX); x_pop_r(&b, RBP);
@@ -7952,8 +8192,8 @@ static void build_stubs(void)
      * never a wrong jump.
      *
      * Before leaving, a miss asks hao_native_from_code (runtime.c) to make
-     * the call itself when the target is a native function the dispatcher
-     * already classified. rsp is 16-aligned here, as at a helper call; rbx
+     * the call itself for a known native function or a registered message
+     * send. rsp is 16-aligned here, as at a helper call; rbx
      * and r12 survive the call by the host ABI, and nothing else lives in a
      * host register at a block boundary. Made, the call leaves cpu.pc at
      * the return address, which is looked up in the jump cache and else
@@ -7983,7 +8223,6 @@ static void build_stubs(void)
     x_jmp_m(&b, xm(R11, 8));
     x_patch8(&b, victim_miss, xb_len(&b));
     x_patch8(&b, victim_empty, xb_len(&b));
-    dx_count_r(&b, DX_PROBE, R8);
     x_lea(&b, 1, RDI, xmi(RCX, RDX, 4, 8 * HAO_JIT_JC_SLOTS));  /* the slot's miss record (16 bytes each) */
     x_mov_ri(&b, R8, (uint64_t)(uintptr_t)&table_epoch);
     x_mov_ld(&b, 8, RSI, xm(R8, 0));                             /* before the probe: an insert during it is noticed */
@@ -8030,15 +8269,18 @@ static void build_stubs(void)
     dx_count_r(&b, DX_PROBE_MISS, R8);
     x_mov_st(&b, 8, xm(RDI, 0), RAX);
     x_mov_st(&b, 8, xm(RDI, 8), RSI);
+    /* Count the three outcomes independently. Concurrent approximate
+     * increments can be lost, so subtracting hits and misses from a
+     * separately counted total can underflow. No extra jump without stats. */
+    size_t counted = jit_count_dispatch ? x_jmp8(&b) : 0;
     x_patch32(&b, known, xb_len(&b));
+    if (jit_count_dispatch) {
+        dx_count_r(&b, DX_PROBE_KNOWN, R8);
+        x_patch8(&b, counted, xb_len(&b));
+    }
     x_mov_ri(&b, RCX, HAO_RETURN_MAGIC);                         /* a callback's end: run_loop's */
     x_alu_rr(&b, XCMP, 1, RAX, RCX);
     size_t magic = x_jcc32(&b, XCC_E);
-    x_mov_ri(&b, RCX, (uint64_t)(uintptr_t)hao_trap_base_slot()); /* a trap (a message send, ...): run_loop's */
-    x_mov_rr(&b, 1, RDI, RAX);
-    x_alu_rm(&b, XSUB, 1, RDI, xm(RCX, 0));
-    x_alu_ri(&b, XCMP, 1, RDI, (int32_t)HAO_TRAP_BYTES);
-    size_t trap = x_jcc32(&b, XCC_B);
     x_mov_rr(&b, 1, RDI, RBX);
     x_mov_ri(&b, RAX, (uint64_t)(uintptr_t)hao_native_from_code);
     x_call_r(&b, RAX);
@@ -8056,7 +8298,6 @@ static void build_stubs(void)
     dx_count(&b, DX_RETURN_HIT);
     size_t exit_branch = xb_len(&b);
     x_patch8(&b, leave, exit_branch);
-    x_patch32(&b, trap, exit_branch);
     x_mov_mi(&b, 8, xm(RBX, CPU_OFF_SCRATCH0), 0);
     x_mov_ri(&b, RAX, HAO_EXIT_BRANCH);
     x_jmp_m(&b, xm(RBX, CPU_OFF_RT_EXIT));
@@ -8074,10 +8315,12 @@ static void build_stubs(void)
      * The fused import-call stub: what a BL to an import stub calls (t_bl_import) after doing the stub's
      * own work, with rax = the slot's value (the branch target, already in cpu.pc), x30 the BL's
      * return address, NZCV in memory. A target whose jump-cache slot names it is guest code: it goes
-     * there, as exit_indirect would. A native target the native-target cache knows is called as the probe
+     * there, as exit_indirect would. BLR checks inline, then calls fused_miss_stub on a miss.
+     * A known native target or a registered message send is called as the probe
      * stub calls it (hao_native_fused, hao_native_from_code's work), and when the call returned to x30 the
-     * stub returns to the call site, which goes on at that address. Everything else (a trap, a callback's
-     * end, guest code not in the jump cache, a native target met for the first time, a call that left pc
+     * stub returns to the call site, which goes on at that address. Other traps leave directly.
+     * Everything else (a callback's end, guest code not in the jump cache,
+     * a native target met for the first time, a call that left pc
      * elsewhere) drops the site's return address and takes the probe stub's path for cpu.pc; a call after
      * which translated code must be left leaves through the exit stub as the probe stub would. rsp: the
      * site's return address and 8 bytes that align the native call (stub_unwind_register's rows).
@@ -8087,8 +8330,6 @@ static void build_stubs(void)
     fused_stub = b.p;
     size_t fused_at = xb_len(&b);
     fr[nfr++] = (cfa_row){0, 72};
-    x_alu_ri(&b, XSUB, 1, RSP, 8);
-    fr[nfr++] = (cfa_row){(uint32_t)(xb_len(&b) - fused_at), 80};
     dx_count(&b, DX_FUSED);
     x_mov_rr(&b, 0, RDX, RAX);
     x_alu_ri(&b, XAND, 0, RDX, (int32_t)((HAO_JIT_JC_SLOTS - 1) << 2));
@@ -8096,33 +8337,31 @@ static void build_stubs(void)
     x_alu_rm(&b, XCMP, 1, RAX, xm(RCX, 0));
     size_t fmiss = x_jcc8(&b, XCC_NE);
     dx_count_r(&b, DX_FUSED_HIT, R8);
-    x_alu_ri(&b, XADD, 1, RSP, 16);
+    x_alu_ri(&b, XADD, 1, RSP, 8);
     fr[nfr++] = (cfa_row){(uint32_t)(xb_len(&b) - fused_at), 64};
     x_jmp_m(&b, xm(RCX, 8));
     x_patch8(&b, fmiss, xb_len(&b));
+    fused_miss_stub = b.p;
+    fr[nfr++] = (cfa_row){(uint32_t)(xb_len(&b) - fused_at), 72};
+    x_alu_ri(&b, XSUB, 1, RSP, 8);
     fr[nfr++] = (cfa_row){(uint32_t)(xb_len(&b) - fused_at), 80};
-    x_mov_ri(&b, RCX, HAO_RETURN_MAGIC);
-    x_alu_rr(&b, XCMP, 1, RAX, RCX);
-    size_t fmagic = x_jcc8(&b, XCC_E);
-    x_mov_ri(&b, RCX, (uint64_t)(uintptr_t)hao_trap_base_slot());
-    x_mov_rr(&b, 1, RDI, RAX);
-    x_alu_rm(&b, XSUB, 1, RDI, xm(RCX, 0));
-    x_alu_ri(&b, XCMP, 1, RDI, (int32_t)HAO_TRAP_BYTES);
-    size_t ftrap = x_jcc8(&b, XCC_B);
+    /* Pass the live target. native_from_code checks the callback sentinel
+     * and admits only the message-send handler among trap slots. */
+    x_mov_rr(&b, 1, RSI, RAX);
     x_mov_rr(&b, 1, RDI, RBX);
     x_mov_ri(&b, RAX, (uint64_t)(uintptr_t)hao_native_fused);
     x_call_r(&b, RAX);
-    x_alu_ri(&b, XCMP, 0, RAX, 1);
-    size_t fleave = x_jcc8(&b, XCC_E);
-    size_t fback = x_jcc8(&b, XCC_A);
+    x_test_rr(&b, 0, RAX, RAX);
+    size_t fback = x_jcc8(&b, XCC_NE);
     dx_count(&b, DX_FUSED_MADE);
+    x_mov_ld(&b, 8, RCX, xm(RSP, 8));   /* unlinked continuation JMP */
     x_alu_ri(&b, XADD, 1, RSP, 8);
     fr[nfr++] = (cfa_row){(uint32_t)(xb_len(&b) - fused_at), 72};
     x_ret(&b);
     x_patch8(&b, fback, xb_len(&b));
-    x_patch8(&b, fmagic, xb_len(&b));
-    x_patch8(&b, ftrap, xb_len(&b));
     fr[nfr++] = (cfa_row){(uint32_t)(xb_len(&b) - fused_at), 80};
+    x_alu_ri(&b, XCMP, 0, RAX, 1);
+    size_t fleave = x_jcc8(&b, XCC_E);
     dx_count(&b, DX_FUSED_BACK);
     x_alu_ri(&b, XADD, 1, RSP, 16);
     fr[nfr++] = (cfa_row){(uint32_t)(xb_len(&b) - fused_at), 64};
@@ -8149,6 +8388,7 @@ static void build_stubs(void)
     jc_none.code = probe_stub;
 }
 
+#ifndef HAO_JIT_EMIT_TEST
 /* 1: the code cache is mapped; -1: no executable memory (interpreter only,
  * no thunks); 0: not tried yet. */
 static int jit_state;
@@ -8389,7 +8629,7 @@ static void rt_bind(hao_cpu *c, uint64_t *jc, void *helper)
  * guest code calling one again) is refused: the caller takes the ordinary
  * path. On return the results are the scratch state's x0-x3 and v0-v3.
  */
-hao_cpu *hao_jit_leaf_run(hao_thread *th, uint64_t pc, const uint64_t args[6])
+hao_cpu *hao_jit_leaf_run(hao_thread *th, uint64_t pc, const uint64_t args[6], uint64_t self, uint64_t result)
 {
     if (!hao_use_jit || __atomic_load_n(&th->leaf_busy, __ATOMIC_RELAXED)) return NULL;
     hao_cpu *s = th->leaf_cpu;
@@ -8408,6 +8648,8 @@ hao_cpu *hao_jit_leaf_run(hao_thread *th, uint64_t pc, const uint64_t args[6])
     __atomic_store_n(&th->leaf_busy, 1, __ATOMIC_RELAXED);
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
     for (int k = 0; k < 6; k++) s->x[k] = args[k];
+    s->x[20] = self;   /* Swift field projections only */
+    s->x[8] = result;
     s->x[30] = HAO_RETURN_MAGIC;
     s->x[31] = (th->cpu.x[31] - 4096) & ~15ull;   /* a leaf touches no stack; a valid value all the same */
     s->pc = pc;
@@ -8542,15 +8784,17 @@ void hao_jit_stats(void)
 {
     if (jit_count_dispatch) {
         uint64_t ind = st_dx[DX_RET] + st_dx[DX_BR] + st_dx[DX_BLR] + st_dx[DX_OTHER];
+        uint64_t hit = st_dx[DX_PROBE_HIT], miss = st_dx[DX_PROBE_MISS], known = st_dx[DX_PROBE_KNOWN];
+        uint64_t probes = hit + miss + known;
         fprintf(stderr, "hao-dispatch: indirect=%llu ret=%llu br=%llu blr=%llu other=%llu probe=%llu (%.1f%%) probe_table_hit=%llu"
-                " probe_table_miss=%llu probe_known=%llu native_made=%llu fused_sites=%llu fused_jc_hit=%llu fused_made=%llu"
+                " probe_table_miss=%llu probe_known=%llu native_made=%llu fused_sites=%llu fused_blr=%llu fused_jc_hit=%llu fused_made=%llu"
                 " fused_fallback=%llu ret_jc_miss=%llu victim_hit=%llu return_hit=%llu return_refill=%llu\n",
                 (unsigned long long)ind, (unsigned long long)st_dx[DX_RET], (unsigned long long)st_dx[DX_BR],
-                (unsigned long long)st_dx[DX_BLR], (unsigned long long)st_dx[DX_OTHER], (unsigned long long)st_dx[DX_PROBE],
-                ind ? 100.0 * (double)st_dx[DX_PROBE] / (double)ind : 0.0, (unsigned long long)st_dx[DX_PROBE_HIT],
-                (unsigned long long)st_dx[DX_PROBE_MISS],
-                (unsigned long long)(st_dx[DX_PROBE] - st_dx[DX_PROBE_HIT] - st_dx[DX_PROBE_MISS]),
-                (unsigned long long)st_dx[DX_NATIVE_MADE], (unsigned long long)st_dx[DX_FUSED], (unsigned long long)st_dx[DX_FUSED_HIT],
+                (unsigned long long)st_dx[DX_BLR], (unsigned long long)st_dx[DX_OTHER], (unsigned long long)probes,
+                ind ? 100.0 * (double)probes / (double)ind : 0.0, (unsigned long long)hit,
+                (unsigned long long)miss, (unsigned long long)known,
+                (unsigned long long)st_dx[DX_NATIVE_MADE], (unsigned long long)st_dx[DX_FUSED], (unsigned long long)st_dx[DX_FUSED_BLR],
+                (unsigned long long)st_dx[DX_FUSED_HIT],
                 (unsigned long long)st_dx[DX_FUSED_MADE], (unsigned long long)st_dx[DX_FUSED_BACK],
                 (unsigned long long)st_dx[DX_RET_MISS], (unsigned long long)st_dx[DX_VICTIM_HIT],
                 (unsigned long long)st_dx[DX_RETURN_HIT], (unsigned long long)st_dx[DX_RETURN_REFILL]);
@@ -8561,7 +8805,7 @@ void hao_jit_stats(void)
     fprintf(stderr, "hao-jit: aot_blocks=%llu aot_rejected=%llu jit_blocks=%llu guest_insns=%llu native=%llu helper=%llu (%.1f%% native) links=%llu code=%lluKB"
             " sites=%llu sites_unaligned=%llu link_skips=%llu table=%u/%u table_kb=%llu maps_kb=%llu map_grows=%u fused=%llu"
             " flag_exits=%llu flag_exits_unsaved=%llu helper_calls=%llu aot_lazy_blobs=%llu aot_lazy_kb=%llu aot_lazy_bursts=%llu mapped_full=%llu mapped_lookups=%llu wx_writes=%llu wx_frozen=%d mapped_locates=%llu"
-            " regcache_hits=%llu regcache_fills=%llu regcache_copies=%llu import_calls=%llu cached_tests=%llu closure_values=%llu closure_entries=%llu\n",
+            " regcache_hits=%llu regcache_fills=%llu regcache_copies=%llu import_calls=%llu cached_tests=%llu local_loops=%llu closure_values=%llu closure_entries=%llu\n",
             (unsigned long long)st_aot_blocks, (unsigned long long)st_aot_rejected, (unsigned long long)st_blocks, (unsigned long long)st_insns, (unsigned long long)st_native,
             (unsigned long long)st_helper, st_native + st_helper ? 100.0 * st_native / (st_native + st_helper) : 0,
             (unsigned long long)st_links, (unsigned long long)(st_bytes >> 10), (unsigned long long)st_sites,
@@ -8574,7 +8818,7 @@ void hao_jit_stats(void)
             (unsigned long long)__atomic_load_n(&st_mapped_lookups, __ATOMIC_RELAXED), (unsigned long long)st_wx, wx_frozen,
             (unsigned long long)__atomic_load_n(&st_mapped_locates, __ATOMIC_RELAXED), (unsigned long long)st_rc_hits,
             (unsigned long long)st_rc_fills, (unsigned long long)st_rc_copies, (unsigned long long)st_fused_calls,
-            (unsigned long long)st_cached_tests, (unsigned long long)st_closure_values,
+            (unsigned long long)st_cached_tests, (unsigned long long)st_local_loops, (unsigned long long)st_closure_values,
             (unsigned long long)__atomic_load_n(&st_closure_entries, __ATOMIC_RELAXED));
     uint64_t counts[HG_COUNT][2];
     for (unsigned g = 0; g < HG_COUNT; g++)
@@ -8927,3 +9171,5 @@ void hao_jit_alias(uint64_t entry, uint64_t guest)
     hao_crit_leave();
     closure_drain_noted();
 }
+
+#endif /* !HAO_JIT_EMIT_TEST */

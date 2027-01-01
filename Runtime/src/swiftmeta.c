@@ -1614,7 +1614,6 @@ void hao_swiftmeta_async_args(hao_cpu *c)
 
 static void *nat_continuation_init, *nat_task_create, *nat_asynclet_begin, *nat_alloc_box, *nat_alloc_array;
 static void *nat_get_keypath;
-static void trap_get_keypath(hao_thread *t, uint64_t arg);   /* key paths, below */
 static void *nat_instantiate_ls[2];
 static void trap_instantiate_ls(hao_thread *t, uint64_t arg);   /* layout string templates, below */
 static void *nat_init_struct_ls;
@@ -1688,7 +1687,7 @@ static const struct { const char *name; void **fn; hao_trap_fn trap; uint64_t ar
     {"_$ss15ContiguousArrayV22_allocateUninitializedyAByxG_SpyxGtSiFZ", &array_factory[2], trap_array_factory, 2},
     {"_$ss15ContiguousArrayV28_allocateBufferUninitialized15minimumCapacitys01_abD0VyxGSi_tFZ", &array_factory[3], trap_array_factory, 3},
     {"_$ss27_allocateUninitializedArrayySayxG_BptBwlF", &nat_alloc_array, trap_storage, 1},
-    {"_swift_getKeyPath", &nat_get_keypath, trap_get_keypath, 0},
+    {"_swift_getKeyPath", &nat_get_keypath, hao_keypath_trap, 0},
     {"_swift_cvw_instantiateLayoutString", &nat_instantiate_ls[0], trap_instantiate_ls, 0},
     {"_swift_generic_instantiateLayoutString", &nat_instantiate_ls[1], trap_instantiate_ls, 1},
     {"_swift_cvw_initStructMetadataWithLayoutString", &nat_init_struct_ls, trap_init_struct_ls, 0},
@@ -1705,7 +1704,7 @@ bool hao_swiftmeta_interpose(const char *name, uint64_t *addr)
     if (k < 0) return false;
     /* without thunks only swift_getKeyPath, which binds shared-cache patterns' slots (data), and the
      * struct layout, a value representation */
-    if (hao_opt.no_swift_thunks && tab[k].trap != trap_get_keypath && tab[k].trap != trap_init_struct_ls)
+    if (hao_opt.no_swift_thunks && tab[k].trap != hao_keypath_trap && tab[k].trap != trap_init_struct_ls)
         return false;
     if (!*tab[k].fn) *tab[k].fn = dlsym(RTLD_DEFAULT, name + 1);
     if (!*tab[k].fn) return false;
@@ -1998,7 +1997,7 @@ static void trap_instantiate_ls(hao_thread *t, uint64_t arg)
 
 static void *nat_get_keypath;
 
-static void trap_get_keypath(hao_thread *t, uint64_t arg)
+void hao_keypath_trap(hao_thread *t, uint64_t arg)
 {
     (void)arg;
     keypath_pattern(t->cpu.x[0]);
@@ -2006,7 +2005,7 @@ static void trap_get_keypath(hao_thread *t, uint64_t arg)
      * Keep object preparation and both pointers, including indirect storage. */
     hao_thunk_native_args_mask(t, 3, false);
     t->native_calls++;
-    hao_native_invoke((uint64_t)(uintptr_t)nat_get_keypath, &t->cpu, 16);
+    hao_native_invoke((uint64_t)(uintptr_t)nat_get_keypath, &t->cpu, 0);
 }
 
 void hao_swiftmeta_stats(void)

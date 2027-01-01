@@ -66,6 +66,7 @@ typedef struct hsig {
     bool unmarshalable; /* too many arguments or too large an aggregate */
     bool fnret;         /* the result is a function pointer ('^?') */
     uint16_t codeslots; /* arm64 argument slots holding code (arm64_code_slots) */
+    uint8_t method_gprs; /* arm64 argument register count for an ObjC method, 0 if unknown */
     bool va;            /* a variadic function's: args are its fixed arguments (".", a callback's only) */
     char va_kind;       /* the format family typing its variadic slots ('p', 'C', 's'; 0 none) */
     int8_t va_fmt;      /* index of that format among the fixed arguments */
@@ -675,7 +676,7 @@ static void fit_encoded_size(htype *a, const hinfo *h, long size)
     a->amb_arg = true;
 }
 
-static uint16_t arm64_code_slots(const hsig *s);
+static uint16_t arm64_code_slots(hsig *s, bool method);
 
 static hsig *parse_sig(const char *enc)
 {
@@ -683,7 +684,7 @@ static hsig *parse_sig(const char *enc)
     if (!s) hao_oom("signature cache");
     hinfo h[2];
     long total, off, prev_off = -1;
-    bool offsets = true;
+    bool offsets = true, method = false;
     const char *p = parse_offset(parse_type(enc, &s->ret, &h[0], 0), &total);
     if (total < 0) offsets = false;
     if (h[0].bad) s->unmarshalable = true;
@@ -705,11 +706,14 @@ static hsig *parse_sig(const char *enc)
         if (s->nargs == MAXARGS) { s->unmarshalable = true; break; }
         htype a;
         hinfo *ha = &h[s->nargs & 1];
-        bool array = *skip_quals(p) == '[';
+        char tag = *skip_quals(p);
+        bool array = tag == '[';
+        if (!s->nargs) method = tag == '@' || tag == '#';
+        if (s->nargs == 1) method &= tag == ':';
         const char *ta = p;
         p = parse_offset(parse_type(p, &a, ha, 0), &off);
         if (!array && !ld_layout(&a, ta)) s->unmarshalable = true;
-        if (a.kind == 'v') { s->unmarshalable |= ha->bad; break; }
+        if (a.kind == 'v') { s->unmarshalable |= ha->bad; method = false; break; }
         if (ha->bad) s->unmarshalable = true;
         if (array) {                                          /* a C array parameter is a pointer */
             memset(&a, 0, sizeof a);
@@ -740,7 +744,7 @@ static hsig *parse_sig(const char *enc)
         if (a->block) s->block_args |= 1ull << k;
     }
     s->simple = !s->va && sig_simple(s);
-    s->codeslots = s->unmarshalable ? 0 : arm64_code_slots(s);
+    s->codeslots = s->unmarshalable ? 0 : arm64_code_slots(s, method && s->nargs >= 2 && !s->ambiguous && !s->va);
     s->fnret = s->ret.kind == 'i' && s->ret.code && !s->ret.block;
     hsig *fit = realloc(s, sizeof *s + (size_t)s->nargs * sizeof(htype));   /* kept for the process: no slack */
     if (fit) s = fit;
@@ -809,6 +813,17 @@ void hao_sig_msgsend_facts(const void *sig, bool *simple, unsigned *codeslots, b
     *codeslots = s ? s->codeslots : 0;
     *fnret = s && s->fnret;
     *memret = s && s->ret.kind == 's' && (s->ret.ld ? !s->ret.nst0 : sysv_class_mem(&s->ret));
+}
+
+/* Only narrow the block scan for a complete method encoding. In particular
+ * a missing vector argument can leave a plausible prefix in the runtime. */
+unsigned hao_sig_msgsend_gprs(const void *sig, const char *selector)
+{
+    const hsig *s = sig;
+    if (!s || !s->method_gprs || !selector) return 8;
+    int nargs = 2;
+    for (; *selector; selector++) nargs += *selector == ':';
+    return nargs == s->nargs ? s->method_gprs : 8;
 }
 
 /* A message record's first message and every signature call ask, so a cached
@@ -948,7 +963,7 @@ static const uint8_t *arm64_get_arg(hao_cpu *c, aapcs_state *st, const htype *t,
  * call's sp) that hold an argument's code slots (htype.code: '^?' function pointers, '@?' blocks, and
  * those fields of a by-value aggregate passed in registers or on the stack), placed as arm64_get_arg
  * places them. An aggregate passed by reference has none here: hao_call_native_sig thunks its copy. */
-static uint16_t arm64_code_slots(const hsig *s)
+static uint16_t arm64_code_slots(hsig *s, bool method)
 {
     aapcs_state st = {0, 0, 0};
     unsigned r = 0;
@@ -987,6 +1002,7 @@ static uint16_t arm64_code_slots(const hsig *s)
             st.nsaa += t->kind == 's' ? (((uint64_t)t->size + 7) & ~7ull) : (uint64_t)t->size;
         }
     }
+    if (method) s->method_gprs = (uint8_t)st.ngrn;
     return (uint16_t)r;
 }
 

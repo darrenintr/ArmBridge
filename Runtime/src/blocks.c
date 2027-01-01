@@ -412,6 +412,28 @@ static void prepare_arg(hao_thread *t, uint64_t a) { prepare_arg_in(t, a, true);
  * register or a local, not an argument). */
 #define STACK_ARG_SLOTS 8
 
+static inline void prepare_register(hao_thread *t, int k, bool swiftcc, bool on)
+{
+    uint64_t a = t->cpu.x[k];
+    if (!a) return;
+    bool image = hao_guest_range_maybe(a);
+    if (image && hao_is_guest_function(a)) t->cpu.x[k] = swiftcc ? hao_swift_thunk_for(a) : hao_thunk_for(a);
+    else if (on) prepare_arg_in(t, a, image);
+}
+
+/* Only the raw guard calls this. make_plan verifies the C runtime entry
+ * and signature. ARC operands still need block and closure preparation. */
+void hao_thunk_raw_args(hao_thread *t, unsigned mask)
+{
+    if (mask == 1) {   /* unary ARC */
+        hao_swift_object_raw_arg(t);
+        prepare_register(t, 0, false, enabled());
+    } else if (mask == 2) {   /* objc_storeStrong, objc_storeWeak, objc_initWeak */
+        hao_swift_objects_raw_args(t);
+        prepare_register(t, 1, false, enabled());
+    } else hao_thunk_native_args_mask(t, mask, false);
+}
+
 /* A native function is about to receive the guest's x0-x7: give guest
  * function pointers, blocks and byrefs among them native entry points.
  * Blocks among the first stack argument slots are prepared too. mask
@@ -423,16 +445,7 @@ void hao_thunk_native_args_mask(hao_thread *t, unsigned mask, bool swiftcc)
     hao_swift_objects_args(t);
     hao_cpu *c = &t->cpu;
     bool on = enabled();
-    for (unsigned m = mask & 0xffu; m; m &= m - 1) {
-        int k = __builtin_ctz(m);
-        uint64_t a = c->x[k];
-        if (!a) continue;
-        /* most values (integers, heap and native pointers) lie in no guest image: one range search
-         * answers both image lookups for them */
-        bool image = hao_guest_range_maybe(a);
-        if (image && hao_is_guest_function(a)) { c->x[k] = swiftcc ? hao_swift_thunk_for(a) : hao_thunk_for(a); continue; }
-        if (on) prepare_arg_in(t, a, image);
-    }
+    for (unsigned m = mask & 0xffu; m; m &= m - 1) prepare_register(t, __builtin_ctz(m), swiftcc, on);
     if (!on || !(mask >> 8) || !on_guest_stack(t, c->x[31], 8 * STACK_ARG_SLOTS)) return;
     const uint64_t *sp = (const uint64_t *)(uintptr_t)c->x[31];
     for (unsigned m = (mask >> 8) & 0xffu; m; m &= m - 1) {
@@ -543,23 +556,30 @@ bool hao_blocks_heal(uint64_t a0, uint64_t target)
     return false;
 }
 
-/* A native method is about to receive x0-x7: blocks only. A slot holding
+/* A native method is about to receive the first gprs registers (all eight
+ * without a proven bound): blocks only. A slot holding
  * a guest function address keeps it here: only the method's encoding says
  * whether the slot is a function pointer the method will call or a value it
  * hands back (a void * context, an NSValue's pointer) that guest code
  * compares with its own address (hao_thunk_native_code_slots). */
-void hao_thunk_native_blocks(hao_thread *t)
+void hao_thunk_native_blocks_gprs(hao_thread *t, unsigned gprs)
 {
     hao_swift_objects_args(t);
     if (!enabled()) return;
-    for (int k = 0; k < 8; k++) prepare_arg(t, t->cpu.x[k]);
+    if (!gprs || gprs > 8) gprs = 8;
+    for (unsigned k = 0; k < gprs; k++) prepare_arg(t, t->cpu.x[k]);
+}
+
+void hao_thunk_native_blocks(hao_thread *t)
+{
+    hao_thunk_native_blocks_gprs(t, 8);
 }
 
 /* A native method is about to receive the argument slots its encoding
  * types as code (hao_sig_msgsend_facts: '^?' function pointers, '@?' blocks,
  * those fields of an aggregate passed by value): a guest function there gets
  * its thunk, a block or byref in a stack slot its helpers (hao_thunk_native_blocks
- * did x0-x7). The typed stack slots are the callee's incoming arguments, so
+ * did the argument registers). The typed stack slots are the callee's incoming arguments, so
  * they are rewritten in place. */
 void hao_thunk_native_code_slots(hao_thread *t, unsigned slots)
 {

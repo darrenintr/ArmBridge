@@ -77,6 +77,8 @@ static void print_stats(void)
             (unsigned long long)t->callbacks, (unsigned long long)t->traps);
     fprintf(stderr, "hao: threads live=%llu freed=%llu\n", (unsigned long long)hao_threads_live,
             (unsigned long long)hao_threads_freed);
+    fprintf(stderr, "hao-native: cache_writes=%u victim_hits=%llu\n",
+            t->ncache_wseq, (unsigned long long)t->ncache_victim_hits);
     if (hao_use_jit) hao_jit_stats();
     hao_blocks_stats();
     hao_fnslots_stats();

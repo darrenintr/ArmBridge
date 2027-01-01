@@ -836,7 +836,7 @@ static void trap_sbx_signal_target(hao_thread *t, uint64_t a)
 
 /* ---- special ABI helpers */
 
-static void trap_nop(hao_thread *t, uint64_t a) { (void)t; (void)a; }  /* __chkstk_darwin: guest stack is committed */
+void hao_chkstk_trap(hao_thread *t, uint64_t a) { (void)t; (void)a; }  /* __chkstk_darwin: guest stack is committed */
 
 static void trap_exec_header(hao_thread *t, uint64_t a)
 {
@@ -1150,7 +1150,7 @@ static const struct { const char *name; hao_trap_fn fn; uint64_t arg; } fixed[] 
      * ____chkstk_darwin, which has thread_chkstk_darwin at the same address: bridge.c answers every name of
      * the address with this trap). arm64 passes the size in x9, x86_64 in rax: the native probe must never
      * see a guest call */
-    {"___chkstk_darwin", trap_nop, 0},
+    {"___chkstk_darwin", hao_chkstk_trap, 0},
     {"__NSGetMachExecuteHeader", trap_exec_header, 0},
     {"__dyld_image_count", trap_dyld_index, DY_COUNT}, {"__dyld_get_image_header", trap_dyld_index, DY_HEADER}, {"_dladdr", trap_dladdr, 0},
     {"__dyld_get_image_name", trap_dyld_index, DY_NAME}, {"__dyld_get_image_vmaddr_slide", trap_dyld_index, DY_VMSLIDE},

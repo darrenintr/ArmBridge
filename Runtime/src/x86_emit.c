@@ -22,9 +22,25 @@ void xb_u8(xbuf *b, uint8_t v)
     if (!b->count) *b->p = v;
     b->p++;
 }
-void xb_u16(xbuf *b, uint16_t v) { xb_u8(b, (uint8_t)v); xb_u8(b, (uint8_t)(v >> 8)); }
-void xb_u32(xbuf *b, uint32_t v) { xb_u16(b, (uint16_t)v); xb_u16(b, (uint16_t)(v >> 16)); }
-void xb_u64(xbuf *b, uint64_t v) { xb_u32(b, (uint32_t)v); xb_u32(b, (uint32_t)(v >> 32)); }
+
+/* x86 immediates, displacements and literals can be unaligned. Keep the
+ * partial prefix and the saturated cursor on overflow, including during
+ * the signal handler's count-only pass. */
+static inline void xb_put(xbuf *b, const void *src, size_t n)
+{
+    size_t left = (size_t)(b->end - b->p);
+    if (__builtin_expect(left < n, 0)) {
+        b->overflow = true;
+        if (!b->count && left) memcpy(b->p, src, left);
+        b->p = b->end;
+        return;
+    }
+    if (!b->count) memcpy(b->p, src, n);
+    b->p += n;
+}
+void xb_u16(xbuf *b, uint16_t v) { xb_put(b, &v, sizeof v); }
+void xb_u32(xbuf *b, uint32_t v) { xb_put(b, &v, sizeof v); }
+void xb_u64(xbuf *b, uint64_t v) { xb_put(b, &v, sizeof v); }
 
 static int fits8(int64_t v) { return v >= -128 && v <= 127; }
 static int fits32(int64_t v) { return v >= INT32_MIN && v <= INT32_MAX; }
@@ -60,7 +76,10 @@ static void rex(xbuf *b, int w, int r, int x, int bb, int force)
 
 static void opcodes(xbuf *b, const uint8_t *op, int n)
 {
-    for (int i = 0; i < n; i++) xb_u8(b, op[i]);
+    if (n == 1) xb_u8(b, op[0]);
+    else if (n == 2) xb_put(b, op, 2);
+    else if (n == 3) xb_put(b, op, 3);
+    else bad(b);
 }
 
 /* reg-direct form: ModRM mod=11. */
@@ -137,13 +156,36 @@ void x_mov_ri(xbuf *b, int dst, uint64_t imm)
     }
 }
 
+/* Most 64-bit MOVs access the guest register file or a CPU field.
+ * [rbx+disp] never has a SIB and always needs REX.W. Put the complete
+ * instruction with one bounds/count check, even on an unaligned cursor. */
+static inline void mov64(xbuf *b, uint8_t opcode, int reg, xmem m)
+{
+    if (m.base != RBX || m.index != XNONE || m.scale != 1) {
+        enc_rm(b, 0, 1, 0, OP1(opcode), reg, m);
+        return;
+    }
+    if (!okreg(b, reg)) return;
+    uint8_t bytes[7] = {(uint8_t)(0x48 | (reg >> 3) << 2), opcode, (uint8_t)((reg & 7) << 3 | RBX)};
+    if (!m.disp) xb_put(b, bytes, 3);
+    else if (fits8(m.disp)) {
+        bytes[2] |= 0x40;
+        bytes[3] = (uint8_t)m.disp;
+        xb_put(b, bytes, 4);
+    } else {
+        bytes[2] |= 0x80;
+        memcpy(bytes + 3, &m.disp, 4);
+        xb_put(b, bytes, 7);
+    }
+}
+
 void x_mov_ld(xbuf *b, int size, int dst, xmem m)
 {
     switch (size) {
     case 1: enc_rm(b, 0, 0, 0, OP2(0x0F, 0xB6), dst, m); break;
     case 2: enc_rm(b, 0, 0, 0, OP2(0x0F, 0xB7), dst, m); break;
     case 4: enc_rm(b, 0, 0, 0, OP1(0x8B), dst, m); break;
-    case 8: enc_rm(b, 0, 1, 0, OP1(0x8B), dst, m); break;
+    case 8: mov64(b, 0x8B, dst, m); break;
     default: bad(b); break;
     }
 }
@@ -164,7 +206,7 @@ void x_mov_st(xbuf *b, int size, xmem m, int src)
     case 1: enc_rm(b, 0, 0, src >= 4, OP1(0x88), src, m); break;
     case 2: enc_rm(b, P_66, 0, 0, OP1(0x89), src, m); break;
     case 4: enc_rm(b, 0, 0, 0, OP1(0x89), src, m); break;
-    case 8: enc_rm(b, 0, 1, 0, OP1(0x89), src, m); break;
+    case 8: mov64(b, 0x89, src, m); break;
     default: bad(b); break;
     }
 }

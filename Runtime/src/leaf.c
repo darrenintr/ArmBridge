@@ -37,7 +37,8 @@
 
 #define LEAF_MAX_INSNS 64
 
-static hao_gmap verdicts = HAO_GMAP_INIT(2, 1, 8, 18);   /* pc -> 1 leaf, 2 not */
+enum { PLAIN = 1, OTHER, PROJECTION };
+static hao_gmap verdicts = HAO_GMAP_INIT(2, 1, 8, 18);
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 void hao_leaf_fork_child(void) { lock = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER; }
 static uint64_t st_leaf, st_not;
@@ -169,16 +170,34 @@ static bool analyze(uint64_t pc)
     return true;
 }
 
-bool hao_leaf_ok(uint64_t pc)
+/* An indirect Swift getter (e.g. Identifiable.id): LDR[B/H] w/xTmp,
+ * [x20, #field]; STR[B/H] w/xTmp, [x8]; RET. Only an explicitly marked
+ * Swift entry can supply swiftself and the indirect result. Keep this
+ * separate from the plain proof, which cannot assume either register.
+ * Execute the original instructions, never cache the field or its value. */
+static bool projection(uint64_t pc)
+{
+    if ((pc & 3) || pc > UINT64_MAX - 12) return false;
+    hao_image *im = hao_image_for_code(pc);
+    if (!im || hao_image_for_code(pc + 4) != im || hao_image_for_code(pc + 8) != im) return false;
+    uint32_t load = hao_code_read32(pc), reg = load & 31;
+    if ((load & 0x3fc003e0u) != 0x39400280u || reg < 9 || reg > 15) return false;
+    uint32_t store = (load & 0xc000001fu) | 0x39000100u;
+    return hao_code_read32(pc + 4) == store && hao_code_read32(pc + 8) == 0xd65f03c0u;
+}
+
+static unsigned verdict(uint64_t pc)
 {
     const uint64_t *e = hao_gmap_get1(&verdicts, pc);
-    if (e) return e[1] == 1;
-    bool ok = analyze(pc);
+    if (e) return (unsigned)e[1];
+    unsigned kind = analyze(pc) ? PLAIN : projection(pc) ? PROJECTION : OTHER;
     hao_crit_enter(); pthread_mutex_lock(&lock);
     bool fresh = false;
     uint64_t *slot = hao_gmap_claim1(&verdicts, pc, &fresh);
-    if (slot && fresh) { slot[1] = ok ? 1 : 2; hao_gmap_publish1(&verdicts, slot, pc); }
+    if (slot && fresh) { slot[1] = kind; hao_gmap_publish1(&verdicts, slot, pc); }
     pthread_mutex_unlock(&lock); hao_crit_leave();
-    __atomic_fetch_add(ok ? &st_leaf : &st_not, 1, __ATOMIC_RELAXED);
-    return ok;
+    __atomic_fetch_add(kind != OTHER ? &st_leaf : &st_not, 1, __ATOMIC_RELAXED);
+    return kind;
 }
+bool hao_leaf_ok(uint64_t pc) { return verdict(pc) == PLAIN; }
+bool hao_leaf_projection(uint64_t pc) { return verdict(pc) == PROJECTION; }

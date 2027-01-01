@@ -1025,7 +1025,7 @@ hao_image *hao_map_image_only(const char *path, char *err, size_t errlen)
 }
 
 static uint32_t load_seq;
-uint64_t hao_ncache_gen = 1;   /* hao/macho.h */
+uint64_t hao_ncache_gen = 1, hao_binding_gen = 1;   /* hao/macho.h */
 uint64_t hao_image_gen = 1;    /* hao/macho.h */
 
 /*

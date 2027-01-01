@@ -6,7 +6,8 @@
  * converts: per call, that walk was most of Dock's and ControlCenter's CPU
  * time in their layout passes. A found address is kept (the libraries that
  * define these symbols are never unloaded). The name must be a string
- * literal: the cache belongs to the call site, not the name. No
+ * literal: each site owns its cache, and an already resolved, identical
+ * literal address can supply another site's first positive result. No
  * thread-local storage: static words per site, written atomically (two
  * threads racing store the same answer).
  *
