@@ -48,5 +48,10 @@ for name in ("moving", "static", "cover"):
             previous = row["uptime_ns"]
     else:
         assert changes == 0 and not samples, summary
+    gaps = sorted(b["uptime_ns"] - a["uptime_ns"] for a, b in zip(samples, samples[1:]))
+    for pct in (95, 99):
+        expected = gaps[(len(gaps)*pct-1)//100] / 1e6 if gaps else None
+        assert summary[f"gap_p{pct}_ms"] == expected, summary
+    assert summary["gaps_ge_100ms"] == sum(gap >= 100000000 for gap in gaps)
     print(f'PASS: {name} region, {changes} changes in {summary["seconds"]}s')
 PY

@@ -1,4 +1,5 @@
 #import <AppKit/AppKit.h>
+#import "../Runtime/src/app_role.h"
 #import <CoreGraphics/CoreGraphics.h>
 #import <stdint.h>
 #import <stdio.h>
@@ -140,7 +141,9 @@ int main(int argc, char **argv) {
         app.applicationIconImage = placeholder;
         if (!matches(app, initial)) return fail("cannot reset the placeholder");
         // Verify the notification itself repairs the icon before running more queued work.
+        int role = hao_app_role();
         [NSNotificationCenter.defaultCenter postNotificationName:NSApplicationDidBecomeActiveNotification object:app];
+        if (hao_app_role() != role) return fail("an inactive windowless process changed task role");
         if (!matches(app, correct)) {
             describeMismatch(app, correct, initial);
             return fail("activation notification did not restore the wrapper raster");

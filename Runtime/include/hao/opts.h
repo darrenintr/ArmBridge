@@ -33,6 +33,7 @@ typedef struct {
                                     lines (runtime.c hao_phase) */
          no_objc_record,         /* HAO_NO_OBJC_RECORD: guest messages to native methods derive their method's facts
                                     on every message instead of from objc.c's per-(class, selector, IMP) record (A/B timing) */
+         no_ui_prefetch,         /* HAO_NO_UI_PREFETCH: leave SwiftUI Space and input queries on demand */
          native_app_libs,        /* HAO_NATIVE_APP_LIBS: try app libraries natively first (open tier only) */
          native_libcxx,          /* HAO_NATIVE_LIBCXX: libc++ stays native (no guest libc++ from the arm64e cache) */
          sigreturn_kernel,       /* HAO_SIGRETURN_KERNEL: hao's signal handlers return through __sigreturn (signals.c) */

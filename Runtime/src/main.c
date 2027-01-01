@@ -1521,8 +1521,8 @@ static int run_guest(const char *path, int fd, hao_slice *mapped, const char *ma
             fprintf(stderr, "hao: cannot start AOT launcher: %s\n", strerror(spawned));
         }
     }
-    extern void hao_app_dock_icon(const char *guest);
-    if (hao_app_domain_root[0]) hao_app_dock_icon(real);
+    extern void hao_app_setup(const char *guest, const char *app_root, bool prefetch, bool stats);
+    if (hao_app_domain_root[0]) hao_app_setup(real, hao_app_domain_root, !hao_opt.no_ui_prefetch, hao_opt.stats);
     hao_phase("main");
     uint64_t args[4] = {(uint64_t)argc, (uint64_t)(uintptr_t)argv, (uint64_t)(uintptr_t)envp, (uint64_t)(uintptr_t)g_apple};
     uint64_t rc = hao_call_guest(hao_current(), img->entry, args, 4);

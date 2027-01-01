@@ -15,6 +15,12 @@ Tests/Brew.sh
 Tests/ZIP.sh
 Tests/Route.sh
 Tests/DockIcon.sh
+clang -IRuntime/src -arch x86_64 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -framework AppKit \
+    Tests/AppRole.m -o "$scratch/app-role"
+"$scratch/app-role"
+clang -arch x86_64 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -framework AppKit \
+    Tests/WindowSpace.m -o "$scratch/window-space"
+"$scratch/window-space"
 Tests/CLI.sh
 Tests/MemoryPerf.sh
 Tests/ArcPerf.sh
@@ -54,6 +60,7 @@ Tests/EnumTags.sh
 Tests/Strings.sh "$PWD/build/bin/hao" "$scratch"
 Tests/SwiftProbe.sh
 Tests/SwiftUI.sh
+HAO_NO_AOT=1 COMPARE_STALLS=1 DRAIN_POOLS=1 CHECK_WINDOW=1 WORKLOAD=all COUNT=252 Tests/InteractionPerf.sh
 Tests/Watch.sh "$PWD/build/bin/armbridge-watch" "$scratch"
 mkdir "$scratch/dry-run"
 Tools/enable.sh --dry-run --home "$scratch/dry-run"

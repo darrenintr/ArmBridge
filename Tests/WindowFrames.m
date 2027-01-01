@@ -234,7 +234,7 @@ static int Run(CGWindowID windowID, double seconds, CGRect roi, BOOL includeSamp
     CGRect scaledROI = CGRectApplyAffineTransform(roi, CGAffineTransformMakeScale(
         surface.size.width / bounds.size.width, surface.size.height / bounds.size.height));
     counter.pixelRegion = CGRectIntersection(surface, CGRectIntegral(scaledROI));
-    if (includeSamples) counter.samples = [NSMutableArray array];
+    counter.samples = [NSMutableArray array];
     SCStream *capture = [[SCStream alloc] initWithFilter:filter configuration:configuration
                                               delegate:counter];
     if (![capture addStreamOutput:counter type:SCStreamOutputTypeScreen
@@ -285,12 +285,28 @@ static int Run(CGWindowID windowID, double seconds, CGRect roi, BOOL includeSamp
             result = Fail(@"window size changed during capture; repeat at fixed size");
             return;
         }
+        // Only intervals between visible changes. The first and last
+        // partial intervals remain part of max_unchanged_ms.
+        NSMutableArray<NSNumber *> *gaps = [NSMutableArray array];
+        uint64_t previous = 0;
+        NSUInteger slow = 0;
         for (NSNumber *timestamp in counter.samples) {
-            PrintJSON(@{@"type": @"sample", @"uptime_ns": timestamp});
+            if (includeSamples) PrintJSON(@{@"type": @"sample", @"uptime_ns": timestamp});
+            uint64_t current = timestamp.unsignedLongLongValue;
+            if (previous) {
+                uint64_t gap = current - previous;
+                [gaps addObject:@(gap)];
+                if (gap >= 100000000) slow++;
+            }
+            previous = current;
         }
+        [gaps sortUsingSelector:@selector(compare:)];
         PrintJSON(@{
             @"type": @"summary", @"window_id": @(windowID), @"seconds": @(seconds),
             @"window_points": @[@(bounds.size.width), @(bounds.size.height)],
+            @"gap_p95_ms": gaps.count ? @(gaps[(gaps.count*95-1)/100].doubleValue/1e6) : (id)NSNull.null,
+            @"gap_p99_ms": gaps.count ? @(gaps[(gaps.count*99-1)/100].doubleValue/1e6) : (id)NSNull.null,
+            @"gaps_ge_100ms": @(slow),
             @"max_unchanged_ms": @(MAX(counter.longestGapNs, counter.startNs + counter.durationNs - counter.lastChangeNs) / 1e6),
             @"roi": @[@(roi.origin.x), @(roi.origin.y), @(roi.size.width), @(roi.size.height)],
             @"start_uptime_ns": @(counter.startNs),
