@@ -794,8 +794,12 @@ void *hao_swift_viewself_call(const hao_cpu *c, uint64_t native);
  * word copy is right or unproven. */
 #define HAO_SITEPACK_MAX 64
 int hao_swift_sitepack(const hao_cpu *c, uint64_t native, uint16_t *off, uint8_t *width);
+bool hao_swift_accelerate_lookup(const char *name, uint64_t *addr);
+bool hao_swift_half_simd(const char *name, uint64_t *addr);
+bool hao_swift_float_core(void *handle, const char *name, uint64_t *addr);
+bool hao_swift_core_lookup(void *handle, const char *name, uint64_t *addr);
 uint64_t hao_swift_float16_description(const char *name, void *constructor);
-void *hao_swift_float16_array(void);
+void *hao_swift_helper(const char *symbol);
 void hao_swift_note_dispatch_thunk(const char *gname, uint64_t native);
 int hao_swift_callee_stack_slots(uint64_t native);   /* SysV stack arguments past x6, x7 its code reads; -1 not shown */
 /* interpose.c: a page the guest mapped or made executable itself (POSIX

@@ -27,9 +27,8 @@
  *     storage as the arm64 deinit does and then the object. The x86_64 class
  *     itself is untouched: native code keeps using it.
  * The copy is not registered with the ObjC runtime; the builder is internal to
- * the stdlib and is not sent ObjC messages. getVaList(_:) is not inlinable: its
- * whole body runs in x86_64 libswiftCore and returns an x86_64 va_list, which
- * this does not convert.
+ * the stdlib and is not sent ObjC messages. The separate, out-of-line
+ * getVaList(_:) entry point is handled by swift_compat.swift.
  */
 #include "hao/runtime.h"
 #include "hao/bridge.h"

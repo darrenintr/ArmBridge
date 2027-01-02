@@ -5634,6 +5634,10 @@ static bool native_sym(void *h, const char *name, bool flat, uint64_t *addr)
     const char *nname = p ? v->native : name;
     char *alt = NULL;
     if (!p) p = native_dlsym(h, sym, flat);
+    if (p && !strcmp(name, "_$ss9getVaListys03CVaC7PointerVSays7CVarArg_pGF")) {
+        void *helper = hao_swift_helper("hao_swift_get_va_list");
+        if (helper) p = helper;
+    }
     if (!p && (p = native_bool_spelling(h, name, flat, &alt))) nname = alt;
     if (!p) return false;
     extern bool hao_cxxstr_vtable(const char *, void *, uint64_t *);
@@ -5665,26 +5669,77 @@ static bool native_sym(void *h, const char *name, bool flat, uint64_t *addr)
     return true;
 }
 
+/* Resolution holds the runtime loader lock. Locate the optional native Swift
+ * helper beside this runtime, and let dyld apply its ordinary loading policy. */
+void *hao_swift_helper(const char *symbol)
+{
+    static void *helper;
+    if (!helper) {
+        Dl_info info;
+        if (!dladdr((void *)hao_swift_helper, &info) || !info.dli_fname) return NULL;
+        const char *slash = strrchr(info.dli_fname, '/');
+        if (!slash) return NULL;
+        char path[PATH_MAX];
+        int n = snprintf(path, sizeof path, "%.*s/libhao_swift_compat.dylib", (int)(slash - info.dli_fname), info.dli_fname);
+        if (n < 0 || (size_t)n >= sizeof path) return NULL;
+        helper = runtime_dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    }
+    return helper ? dlsym(helper, symbol) : NULL;
+}
+
+// Each helper has the same Swift calling convention, generic metadata
+// arguments and buffer witnesses as its device overload.
+bool hao_swift_accelerate_lookup(const char *name, uint64_t *addr)
+{
+    static const struct { const char *guest, *host; } adapters[] = {
+        { "_$s10Accelerate4vDSPO14float16ToFloatySaySfGxAA0A6BufferRzs7Float16V7ElementRtzlFZ",
+          "hao_swift_float16_to_float" },
+        { "_$s10Accelerate4vDSPO14floatToFloat16ySays0E0VGxAA0A6BufferRzSf7ElementRtzlFZ",
+          "hao_swift_float_to_float16" },
+        { "_$s10Accelerate4vDSPO15convertElements2of2toyx_q_ztAA0A6BufferRzAA0a7MutableG0R_Sf7ElementRtzs7Float16VAIRt_r0_lFZ",
+          "hao_swift_store_float16" },
+        { "_$s10Accelerate4vDSPO15convertElements2of2toyx_q_ztAA0A6BufferRzAA0a7MutableG0R_s7Float16V7ElementRtzSfAKRt_r0_lFZ",
+          "hao_swift_store_float" },
+    };
+    for (size_t i = 0; i < sizeof adapters / sizeof *adapters; ++i) {
+        if (strcmp(name, adapters[i].guest)) continue;
+        void *fn = hao_swift_helper(adapters[i].host);
+        if (!fn) return false;
+        *addr = (uint64_t)(uintptr_t)fn;
+        return true;
+    }
+    return false;
+}
+
 /* ARM-only Swift entry points, after ordinary symbol lookup on the import
  *'s actual native dependency has failed. */
 static bool missing_swift_symbol(hao_image *im, int ordinal, void *handle, const char *name, uint64_t *addr)
 {
-    if (handle && !missing_dependency(handle) && handle != RTLD_DEFAULT &&
-        !strcmp(im->deps[ordinal - 1], "/usr/lib/swift/libswiftAccelerate.dylib") &&
-        !strcmp(name, "_$s10Accelerate4vDSPO14float16ToFloatySaySfGxAA0A6BufferRzs7Float16V7ElementRtzlFZ")) {
-        void *p = hao_swift_float16_array();
-        if (!p) return false;
-        hao_bridge_bind(name, name, (uint64_t)(uintptr_t)p);
-        *addr = (uint64_t)(uintptr_t)p;
+    if (!handle || missing_dependency(handle) || handle == RTLD_DEFAULT) return false;
+    const char *dep = im->deps[ordinal - 1];
+    if (!strcmp(dep, "/usr/lib/swift/libswiftAccelerate.dylib")) {
+        if (!hao_swift_accelerate_lookup(name, addr)) return false;
+        hao_bridge_bind(name, name, *addr);
         return true;
     }
+    if (!strcmp(dep, "/usr/lib/swift/libswiftsimd.dylib")) {
+        if (!hao_swift_half_simd(name, addr)) return false;
+    } else if (strcmp(dep, "/usr/lib/swift/libswiftCore.dylib") ||
+               !hao_swift_core_lookup(handle, name, addr)) return false;
+    hao_bridge_bind_trap(name, HAO_BRS_TRAP);
+    return true;
+}
+
+/* The SDK coverage probe uses this same resolver with the system core handle. */
+bool hao_swift_core_lookup(void *handle, const char *name, uint64_t *addr)
+{
     const char *core = "/usr/lib/swift/libswiftCore.dylib";
-    if (!handle || missing_dependency(handle) || handle == RTLD_DEFAULT ||
-        strcmp(name, "_$ss7Float16V11descriptionSSvg") || strcmp(im->deps[ordinal - 1], core)) return false;
+    if (!handle || missing_dependency(handle) || handle == RTLD_DEFAULT) return false;
+    if (hao_swift_float_core(handle, name, addr)) return true;
+    if (strcmp(name, "_$ss7Float16V11descriptionSSvg")) return false;
     void *constructor = dlsym(handle, "$sSS7cStringSSSPys4Int8VG_tcfC");
     if (!constructor || !defined_in(constructor, core)) return false;
     *addr = hao_swift_float16_description(name, constructor);
-    hao_bridge_bind_trap(name, HAO_BRS_TRAP);
     return true;
 }
 

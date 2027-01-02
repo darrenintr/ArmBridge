@@ -92,24 +92,6 @@ uint64_t hao_swift_float16_description(const char *name, void *constructor)
     return hao_trap_address(name, float16_description_trap, (uint64_t)(uintptr_t)constructor);
 }
 
-/* Resolution holds the runtime loader lock. Locate the optional native Swift
- * helper beside this runtime, and let dyld apply its ordinary loading policy. */
-void *hao_swift_float16_array(void)
-{
-    static void *helper;
-    if (!helper) {
-        Dl_info info;
-        if (!dladdr((void *)hao_swift_float16_array, &info) || !info.dli_fname) return NULL;
-        const char *slash = strrchr(info.dli_fname, '/');
-        if (!slash) return NULL;
-        char path[PATH_MAX];
-        int n = snprintf(path, sizeof path, "%.*s/libhao_swift_compat.dylib", (int)(slash - info.dli_fname), info.dli_fname);
-        if (n < 0 || (size_t)n >= sizeof path) return NULL;
-        helper = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-    }
-    return helper ? dlsym(helper, "hao_swift_float16_to_float") : NULL;
-}
-
 /* Swift.Float16's metadata once its 2-byte POD witnesses are installed and
  * read back (float16_layout); NULL before, or if that failed. */
 static const void *float16_relaid;
