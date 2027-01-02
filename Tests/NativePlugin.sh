@@ -4,6 +4,8 @@ cd "$(dirname "$0")/.."
 
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/armbridge-native-plugin.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
+xcrun clang -arch x86_64 -O2 -Wall -Wextra -Werror -IRuntime/src Tests/NativeGPU.c -o "$scratch/gpu-policy"
+"$scratch/gpu-policy" "$scratch/gpu-policy"
 app="$scratch/NativePlugin.app"
 binary="$app/Contents/MacOS/NativePlugin"
 mkdir -p "$app/Contents/MacOS"

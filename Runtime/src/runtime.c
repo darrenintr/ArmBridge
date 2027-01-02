@@ -23,6 +23,7 @@
 #include "hao/swiftvalue.h"
 #include "hao/bridge.h"
 #include "hao/native_bundle.h"
+#include "native_gpu.h"
 #include "hao/dlsym_once.h"
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -5899,10 +5900,19 @@ static void *native_bundle_open2(const char *path, int flags, const void *ra, ch
         Dl_info site = {0};
         char real[PATH_MAX];
         if (dladdr(ra, &site) && site.dli_fname &&
-            !strcmp(site.dli_fname, "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation") &&
+            !strcmp(site.dli_fname, HAO_COREFOUNDATION) &&
             realpath(path, real) && path_under(real, "/System/Library") &&
             strstr(real, "/Contents/MacOS/") && !selected_arm_path(real) &&
             !hao_is_arm_only_loadable(real, true)) return NULL;
+    }
+    /* Metal discovers drivers lazily. Keep native driver code and its
+     * private libraries in dyld without initializing a GPU in every app. */
+    if (!caller && hao_app_domain_root[0] && path && !strncmp(path, HAO_GPU_ROOT, sizeof HAO_GPU_ROOT - 1)) {
+        Dl_info site = {0};
+        if (dladdr(ra, &site) && site.dli_fname && hao_gpu_request(path, site.dli_fname) &&
+            !selected_arm_path(path) && hao_gpu_protected_path(path) &&
+            (!strcmp(site.dli_fname, HAO_COREFOUNDATION) || hao_gpu_protected_path(site.dli_fname)) &&
+            !hao_is_arm_only_loadable(path, true)) return NULL;
     }
     if (hao_app_domain_root[0] && path && path[0] != '/' && path[0] != '@' && strchr(path, '/')) {
         const char *refused;

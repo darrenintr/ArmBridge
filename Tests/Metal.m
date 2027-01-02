@@ -1,6 +1,8 @@
 #import <Foundation/Foundation.h>
 #import <IOKit/IOKitLib.h>
 #import <Metal/Metal.h>
+#include <dlfcn.h>
+#include <objc/runtime.h>
 
 enum { elementCount = 32, textureWidth = 8, textureHeight = 8, rowBytes = 256 };
 
@@ -107,6 +109,15 @@ static void render(id<MTLDevice> device, id<MTLCommandBuffer> commands,
 int metalProbe(const char *libraryPath, BOOL offscreen, BOOL report) {
     @autoreleasepool {
         id<MTLDevice> device = openDevice(offscreen);
+#if defined(__arm64__)
+        // A native framework may use the driver. Guest dlopen still cannot
+        // acquire a native handle, even after Metal has loaded the image.
+        const char *image = class_getImageName(object_getClass(device));
+        if (!offscreen && image && !strncmp(image, "/Library/GPUBundles/", strlen("/Library/GPUBundles/"))) {
+            require(!dlopen(image, RTLD_LAZY | RTLD_NOLOAD), @"direct guest GPU dlopen was allowed", nil);
+            (void)dlerror();
+        }
+#endif
         NSError *error = nil;
         NSURL *libraryURL = [NSURL fileURLWithPath:@(libraryPath)];
         id<MTLLibrary> library = [device newLibraryWithURL:libraryURL error:&error];

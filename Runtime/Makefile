@@ -117,6 +117,8 @@ NO_TLV = @if otool -l $@ | grep -q __thread_vars; then \
 $(B)/dock_icon.o: src/dock_icon.m src/app_role.h $(MIN_STAMP)
 	$(CC) $(ARCH) $(REPRO) -O2 $(WARN) -fno-objc-arc -c $< -o $@
 
+$(B)/runtime.o: src/native_gpu.h
+
 $(B)/libhao.dylib: $(RT_O) $(B)/libhaocore.a
 	$(CC) $(ARCH) -dynamiclib -install_name @rpath/libhao.dylib $(OSO) -o $@ $(RT_O) $(B)/libhaocore.a -lobjc -lffi
 	$(NO_TLV)
