@@ -74,6 +74,7 @@ typedef struct {
 typedef struct {
     MachInfo intel;
     MachInfo arm;
+    BOOL nonDeviceSlice, anyEncrypted, anySigned, anyUnsigned;
 } InfoPair;
 
 typedef struct {
@@ -108,10 +109,11 @@ static int armSliceRank(uint32_t subtype) {
     return capabilities == 0 || capabilities == 0x80000000u ? 3 : 2;
 }
 
-static BOOL inspectSlice(int fd, uint64_t offset, uint64_t size, const FatSlice *slice, InfoPair *pair) {
+static BOOL inspectSlice(int fd, uint64_t offset, uint64_t size, const FatSlice *slice, InfoPair *pair,
+                         uint32_t fileType) {
     struct mach_header_64 header;
     if (size < sizeof(header) || !readAt(fd, offset, &header, sizeof(header)) ||
-        header.magic != MH_MAGIC_64 || header.filetype != MH_EXECUTE ||
+        header.magic != MH_MAGIC_64 || header.filetype != fileType ||
         (slice && (slice->cpu != (uint32_t)header.cputype || slice->subtype != (uint32_t)header.cpusubtype)) ||
         header.sizeofcmds > size - sizeof(header) || header.sizeofcmds > 16 * 1024 * 1024 ||
         !header.ncmds || header.ncmds > 65535 ||
@@ -184,6 +186,10 @@ static BOOL inspectSlice(int fd, uint64_t offset, uint64_t size, const FatSlice 
     }
     if (remaining) return NO;
 
+    pair->nonDeviceSlice |= header.cputype != CPU_TYPE_ARM64 || info.platform != PLATFORM_IOS;
+    pair->anyEncrypted |= info.encrypted;
+    pair->anySigned |= info.signedImage;
+    pair->anyUnsigned |= !info.signedImage;
     if (header.cputype == CPU_TYPE_ARM64) {
         if (!pair->arm.found || armSliceRank(info.subtype) > armSliceRank(pair->arm.subtype)) {
             pair->arm = info;
@@ -222,10 +228,10 @@ static BOOL readFatSlice(int fd, uint64_t position, BOOL wide, FatSlice *slice) 
     return YES;
 }
 
-static BOOL readMach(int fd, uint64_t length, InfoPair *pair) {
+static BOOL readMachOfType(int fd, uint64_t length, InfoPair *pair, uint32_t fileType) {
     struct fat_header header;
     if (length < sizeof(header) || !readAt(fd, 0, &header, sizeof(header))) return NO;
-    if (header.magic == MH_MAGIC_64) return inspectSlice(fd, 0, length, NULL, pair);
+    if (header.magic == MH_MAGIC_64) return inspectSlice(fd, 0, length, NULL, pair, fileType);
 
     BOOL wide = header.magic == FAT_CIGAM_64;
     if (!wide && header.magic != FAT_CIGAM) return NO;
@@ -253,10 +259,25 @@ static BOOL readMach(int fd, uint64_t length, InfoPair *pair) {
 
     for (uint32_t index = 0; index < count; index++) {
         FatSlice *slice = &slices[index];
-        if ((slice->cpu == CPU_TYPE_ARM64 || slice->cpu == CPU_TYPE_X86_64) &&
-            !inspectSlice(fd, slice->offset, slice->size, slice, pair)) return NO;
+        if (slice->cpu != CPU_TYPE_ARM64 && slice->cpu != CPU_TYPE_X86_64) {
+            pair->nonDeviceSlice = YES;
+            continue;
+        }
+        if (!inspectSlice(fd, slice->offset, slice->size, slice, pair, fileType)) return NO;
     }
     return pair->intel.found || pair->arm.found;
+}
+
+static BOOL readMach(int fd, uint64_t length, InfoPair *pair) {
+    return readMachOfType(fd, length, pair, MH_EXECUTE);
+}
+
+static NSString *deviceIssue(InfoPair pair) {
+    if (!pair.arm.found || pair.nonDeviceSlice) return @"IPA 只支援 ARM64 或 ARM64e 的 iPhoneOS 真機程式碼。";
+    if (pair.anyEncrypted) return @"不支援加密的 IPA。請使用本機未加密的開發版本。";
+    if (pair.anySigned && pair.anyUnsigned) return @"不同架構的簽署狀態不一致。";
+    if (pair.arm.minimumOS > systemVersion()) return @"此 IPA 要求較新的 iOS 執行環境。";
+    return nil;
 }
 
 static const int directoryFlags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_DIRECTORY;
@@ -300,6 +321,7 @@ static BOOL sameFile(struct stat a, struct stat b) {
 @interface Target : NSObject
 @property (strong, readonly) NSURL *url, *binary;
 @property (copy, readonly) NSString *name, *arch, *message, *bundleID, *minimum;
+@property (copy, readonly) NSArray<NSNumber *> *deviceFamilies;
 @property (readonly) BOOL native, valid, ios, signedImage;
 - (instancetype)initWithURL:(NSURL *)url;
 - (instancetype)initWithURL:(NSURL *)url ios:(BOOL)ios;
@@ -348,7 +370,7 @@ static BOOL sameFile(struct stat a, struct stat b) {
     const char *bundlePath = _url.fileSystemRepresentation;
     int bundle = bundlePath ? open(bundlePath, directoryFlags) : -1;
     if (bundle < 0) return @"找不到應用程式目錄，或沒有讀取權限。";
-    int contents = openat(bundle, "Contents", directoryFlags);
+    int contents = openat(bundle, _ios ? "." : "Contents", directoryFlags);
     close(bundle);
     if (contents < 0) return @"找不到有效的 Contents 目錄。請先完整解壓應用程式。";
     NSString *issue = [self inspectContents:contents];
@@ -378,12 +400,12 @@ static BOOL sameFile(struct stat a, struct stat b) {
         _bundleID = [plist[@"CFBundleIdentifier"] copy];
     }
 
-    NSURL *folder = [_url URLByAppendingPathComponent:@"Contents/MacOS" isDirectory:YES];
+    NSURL *folder = _ios ? _url : [_url URLByAppendingPathComponent:@"Contents/MacOS" isDirectory:YES];
     _binary = [folder URLByAppendingPathComponent:executable isDirectory:NO];
     const char *binaryPath = _binary.fileSystemRepresentation;
     if (!binaryPath || strlen(binaryPath) >= PATH_MAX) return @"應用程式路徑過長，請將它移到較淺的目錄。";
 
-    int macOS = openat(contents, "MacOS", directoryFlags);
+    int macOS = openat(contents, _ios ? "." : "MacOS", directoryFlags);
     if (macOS < 0) return @"找不到有效的 Contents/MacOS 目錄，主程式目錄不可使用符號連結。";
     const char *binaryName = [NSFileManager.defaultManager fileSystemRepresentationWithPath:executable];
     int binary = binaryName ? openat(macOS, binaryName, fileFlags) : -1;
@@ -397,9 +419,6 @@ static BOOL sameFile(struct stat a, struct stat b) {
         faccessat(macOS, binaryName, X_OK, AT_SYMLINK_NOFOLLOW | AT_EACCESS) == 0;
     close(macOS);
     InfoPair pair = {0};
-    struct mach_header_64 header;
-    BOOL thinDevice = !_ios || (executableFile && readAt(binary, 0, &header, sizeof header) &&
-                                header.magic == MH_MAGIC_64 && header.cputype == CPU_TYPE_ARM64);
     BOOL validMach = executableFile && _binaryStatus.st_size >= 0 &&
         readMach(binary, (uint64_t)_binaryStatus.st_size, &pair);
     close(binary);
@@ -418,12 +437,20 @@ static BOOL sameFile(struct stat a, struct stat b) {
     MachInfo chosen = _native ? pair.intel : pair.arm;
     _signedImage = chosen.signedImage;
     if (_ios) {
-        if (!thinDevice || !chosen.found || chosen.platform != PLATFORM_IOS || _native)
-            return @"IPA 必須包含單一 ARM64 iPhoneOS 真機執行檔。";
-        if (chosen.encrypted) return @"不支援加密的 IPA。請使用本機未簽署的開發版本。";
+        NSString *issue = deviceIssue(pair);
+        if (issue) return issue;
         if (!_bundleID.length || !safeExecutableName(_bundleID) || ![plist[@"CFBundlePackageType"] isEqual:@"APPL"] ||
-            ![plist[@"CFBundleSupportedPlatforms"] isEqual:@[@"iPhoneOS"]])
+            (plist[@"CFBundleSupportedPlatforms"] && ![plist[@"CFBundleSupportedPlatforms"] isEqual:@[@"iPhoneOS"]]))
             return @"無效的 iOS 應用程式資料。";
+        NSArray *families = plist[@"UIDeviceFamily"];
+        if (families) {
+            if (![families isKindOfClass:NSArray.class] ||
+                (![families containsObject:@1] && ![families containsObject:@2]))
+                return @"此套件未列出 iPhone 或 iPad 支援。";
+            NSMutableArray *supported = [NSMutableArray array];
+            for (NSNumber *family in @[@1, @2]) if ([families containsObject:family]) [supported addObject:family];
+            _deviceFamilies = [supported copy];
+        }
         uint32_t minimum = MAX(chosen.minimumOS, versionNumber(plist[@"MinimumOSVersion"]));
         _minimum = labelForVersion(minimum);
         if (minimum > systemVersion()) return @"此 IPA 要求較新的 iOS 執行環境。";

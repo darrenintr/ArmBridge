@@ -74,3 +74,35 @@ if [ -z "${REDNAVI_OFFSCREEN_BUNDLE:-}" ]; then
     done
     echo 'PASS: SwiftUI editor with and without device prefetch matches native Metal'
 fi
+
+# Use the real Catalyst launcher and an iPhoneOS shader library. A successful
+# open alone says nothing about device discovery or guest command submission.
+[ -z "${REDNAVI_OFFSCREEN_BUNDLE:-}" ] || exit 0
+cli=$(dirname "$engine")/armbridge
+if ! sdk=$(xcrun --sdk iphoneos --show-sdk-path 2>/dev/null) || [ ! -x "$cli" ]; then
+    echo 'SKIP: Metal IPA requires the iPhoneOS SDK and an adjacent armbridge installer'
+    exit 0
+fi
+ios="$scratch/Payload/MetalIPA.app"
+mkdir -p "$ios"
+xcrun --sdk iphoneos metal -mios-version-min=18.0 -c Tests/Metal.metal -o "$scratch/iOS.air"
+xcrun --sdk iphoneos metallib "$scratch/iOS.air" -o "$ios/Shaders.metallib"
+xcrun clang -target arm64-apple-ios18.0 -isysroot "$sdk" -O2 -fobjc-arc \
+    -Wall -Wextra -Werror -framework Foundation -framework Metal Tests/Metal.m -o "$ios/MetalIPA"
+/usr/bin/python3 -I - "$ios/Info.plist" <<'PY'
+import plistlib, sys
+with open(sys.argv[1], "wb") as f:
+    plistlib.dump(dict(CFBundleExecutable="MetalIPA", CFBundleIdentifier="dev.local.ArmBridge.MetalIPA",
+                       CFBundlePackageType="APPL", CFBundleVersion="1", MinimumOSVersion="18.0",
+                       CFBundleSupportedPlatforms=["iPhoneOS"], UIDeviceFamily=[1, 2]), f)
+PY
+(cd "$scratch" && /usr/bin/zip -qr Metal.ipa Payload)
+"$cli" install "$scratch/Metal.ipa" --destination "$scratch/installed"
+bounded /usr/bin/open -W -n -g --stdout "$scratch/ios.log" --stderr "$scratch/ios.err" \
+    "$scratch/installed/MetalIPA.app" || status=$?
+if [ "$status" -ne 0 ] || ! grep '^PASS: Metal ' "$scratch/ios.log" > "$scratch/ios-result.log"; then
+    tail -n 40 "$scratch/ios.err" >&2
+    exit 1
+fi
+diff -u "$scratch/native.log" "$scratch/ios-result.log"
+echo 'PASS: ARM64 IPA Metal output matches native'

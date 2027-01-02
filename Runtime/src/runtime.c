@@ -5352,8 +5352,24 @@ static void *open_library(hao_image *img, const char *name, bool cxx, hao_image 
             }
         }
     }
+    /* The device ActivityKit API exists on Catalyst but rejects requests
+     * from this host. Keep the complete Swift type family (including the
+     * attributes protocol and all dispatch thunks) in one image. */
+    if (!strcmp(name, "/System/Library/Frameworks/ActivityKit.framework/ActivityKit") &&
+        dyld_get_active_platform() == PLATFORM_MACCATALYST &&
+        dlsym(RTLD_MAIN_ONLY, "$s11ActivityKit0A10AttributesMp"))
+        return RTLD_MAIN_ONLY;
     const char *refused;
     for_each_candidate(img, name, try_candidate, &x, &refused);
+    /* The Intel Catalyst cache has desktop GL but may lack OpenGLES.
+     * Only the IPA host supplies EAGL and the Core Video glue. Resolve
+     * common GL entry points against the system driver in that case. */
+    if (!x.handle && !x.guest && !refused && !x.refused_companion &&
+        !strcmp(name, "/System/Library/Frameworks/OpenGLES.framework/OpenGLES") &&
+        dyld_get_active_platform() == PLATFORM_MACCATALYST &&
+        dlsym(RTLD_MAIN_ONLY, "OBJC_CLASS_$_EAGLContext"))
+        x.handle = runtime_dlopen("/System/Library/Frameworks/OpenGL.framework/OpenGL",
+                                  RTLD_LAZY | RTLD_LOCAL);
     /* The IPA front end provides just AppDistributor for local builds.
      * Never search disk for an unavailable iOS system framework. */
     if (!x.handle && !x.guest && !refused && !x.refused_companion &&
@@ -5494,7 +5510,9 @@ static int variant_cmp(const void *key, const void *e) { return strcmp(key, ((co
 static void *native_dlsym(void *h, const char *sym, bool flat)
 {
     void *p = dlsym(h, sym);
-    if (!p && flat && h != RTLD_DEFAULT) p = dlsym(RTLD_DEFAULT, sym);
+    // Never mix the host's local Swift modules with a system framework
+    // of the same name. An unsupported import must remain unresolved.
+    if (!p && flat && h != RTLD_DEFAULT && h != RTLD_MAIN_ONLY) p = dlsym(RTLD_DEFAULT, sym);
     return p;
 }
 
@@ -5634,6 +5652,31 @@ static bool native_sym(void *h, const char *name, bool flat, uint64_t *addr)
     const char *nname = p ? v->native : name;
     char *alt = NULL;
     if (!p) p = native_dlsym(h, sym, flat);
+    if (p && (!strcmp(name, "_CFBundleGetMainBundle") || !strcmp(name, "_CFBundleGetBundleWithIdentifier")) &&
+        dyld_get_active_platform() == PLATFORM_MACCATALYST) {
+        void *bundle = dlsym(RTLD_MAIN_ONLY, !strcmp(name, "_CFBundleGetMainBundle") ?
+                              "hao_ipa_main_cf_bundle" : "hao_ipa_bundle_by_id");
+        if (bundle) p = bundle;
+    }
+    if (p && (!strncmp(name, "_gl", 3) || !strncmp(name, "_VTDecompressionSession", 23)) &&
+        dyld_get_active_platform() == PLATFORM_MACCATALYST &&
+        (!strcmp(name, "_VTDecompressionSessionCreate") || !strcmp(name, "_VTDecompressionSessionDecodeFrame") ||
+         !strcmp(name, "_VTDecompressionSessionInvalidate") || !strcmp(name, "_glDeleteTextures") || !strcmp(name, "_glTexParameteriv") ||
+         !strcmp(name, "_glGetTexParameteriv") || !strcmp(name, "_glTexParameterfv") ||
+         !strcmp(name, "_glGetTexParameterfv") || !strcmp(name, "_glLinkProgram"))) {
+        char alias[64];
+        snprintf(alias, sizeof alias, "hao_ipa%s", name);
+        void *adapter = dlsym(RTLD_MAIN_ONLY, alias);
+        if (adapter) p = adapter;
+    }
+    if (p && (!strcmp(name, "_glDrawArrays") || !strcmp(name, "_glFlush") || !strcmp(name, "_glFinish") ||
+              !strcmp(name, "_glBindFramebuffer") || !strcmp(name, "_glBindFramebufferOES")) &&
+        dyld_get_active_platform() == PLATFORM_MACCATALYST) {
+        void *sync = dlsym(RTLD_MAIN_ONLY, !strcmp(name, "_glDrawArrays") ? "hao_ipa_glDrawArrays" :
+                           !strcmp(name, "_glFlush") ? "hao_ipa_glFlush" :
+                           !strcmp(name, "_glFinish") ? "hao_ipa_glFinish" : "hao_ipa_glBindFramebuffer");
+        if (sync) p = sync;
+    }
     if (p && !strcmp(name, "_$ss9getVaListys03CVaC7PointerVSays7CVarArg_pGF")) {
         void *helper = hao_swift_helper("hao_swift_get_va_list");
         if (helper) p = helper;
@@ -5989,6 +6032,17 @@ static int native_bundle_expand(const char *path, const void *ra, char *out, siz
 }
 static void *bundle_open(const char *path, int flags, bool dylib, bool app, bool pinned, hao_image *loader, char *why, size_t n);
 static void *native_bundle_open(const char *path, int flags, char *why, size_t n) { return bundle_open(path, flags, false, false, false, NULL, why, n); }
+/* iOS permits a flat framework name in dlopen, e.g. Kit.framework/Kit.
+ * Search the calling image's runpaths, never a host framework directory. */
+static bool device_framework_name(const char *path)
+{
+    const char *slash = strchr(path, '/');
+    const size_t suffix = sizeof ".framework" - 1;
+    if (!slash || path[0] == '.' || path[0] == '@' || (size_t)(slash - path) <= suffix) return false;
+    size_t len = (size_t)(slash - path) - suffix;
+    return !memcmp(path + len, ".framework", suffix) && strlen(slash + 1) == len &&
+           !memcmp(path, slash + 1, len);
+}
 /* Foundation opens an NSBundle on behalf of the program. Its immediate return
  * address is native even when the running guest requested its own plug-in. */
 static bool app_bundle_request(const char *path, const void *ra)
@@ -6029,15 +6083,17 @@ static void *native_bundle_open2(const char *path, int flags, const void *ra, ch
     }
     /* CFBundle loads system plug-ins for native frameworks, including the
      * requirement parser, Audio Units and HID. A guest handle cannot supply
-     * an untyped function pointer to a native client. Let dyld choose and
+     * an untyped function pointer to a native client. CGL opens its own
+     * system renderer through libGFXShared. Let dyld choose and
      * validate its own slice, including on reopen and RTLD_NOLOAD. Never
      * change a guest dlopen or the routing of app-owned plug-ins. */
     if (!caller && path && path_under(path, "/System/Library") && strstr(path, "/Contents/MacOS/")) {
         Dl_info site = {0};
         char real[PATH_MAX];
         if (dladdr(ra, &site) && site.dli_fname &&
-            !strcmp(site.dli_fname, HAO_COREFOUNDATION) &&
             realpath(path, real) && path_under(real, "/System/Library") &&
+            (!strcmp(site.dli_fname, HAO_COREFOUNDATION) ||
+             (!strcmp(path, real) && hao_gpu_request(real, site.dli_fname))) &&
             strstr(real, "/Contents/MacOS/") && !selected_arm_path(real) &&
             !hao_is_arm_only_loadable(real, true)) return NULL;
     }
@@ -6045,6 +6101,12 @@ static void *native_bundle_open2(const char *path, int flags, const void *ra, ch
      * private libraries in dyld without initializing a GPU in every app. */
     if (!caller && hao_app_domain_root[0] && path && !strncmp(path, HAO_GPU_ROOT, sizeof HAO_GPU_ROOT - 1)) {
         Dl_info site = {0};
+        /* Only the native Catalyst executable can retain an already loaded
+         * driver dependency. No new images, global promotion or guest opens. */
+        if (flags == (RTLD_NOLOAD | RTLD_NOW | RTLD_LOCAL) && hao_gpu_video_dependency(path) &&
+            dyld_get_active_platform() == PLATFORM_MACCATALYST &&
+            dladdr(ra, &site) && site.dli_fbase == (const void *)_dyld_get_image_header(0) &&
+            !selected_arm_path(path) && hao_gpu_protected_path(path) && native_library_loaded(path)) return NULL;
         if (dladdr(ra, &site) && site.dli_fname && hao_gpu_request(path, site.dli_fname) &&
             !selected_arm_path(path) && hao_gpu_protected_path(path) &&
             (!strcmp(site.dli_fname, HAO_COREFOUNDATION) || hao_gpu_protected_path(site.dli_fname)) &&
@@ -6072,7 +6134,17 @@ static void *native_bundle_open2(const char *path, int flags, const void *ra, ch
     }
     if (hao_app_domain_root[0] && path && !native_cache_path(path)) {
         char candidate[PATH_MAX];
-        if (!strchr(path, '/')) {
+        if (caller && device_framework_name(path) && dyld_get_active_platform() == PLATFORM_MACCATALYST &&
+            dlsym(RTLD_MAIN_ONLY, "hao_ipa_main_bundle")) {
+            struct first_file first = {candidate, sizeof candidate, false};
+            const char *refused = NULL;
+            if (snprintf(resolved, sizeof resolved, "@rpath/%s", path) < (int)sizeof resolved) {
+                lock_loads();
+                for_each_candidate(caller, resolved, first_file, &first, &refused);
+                unlock_loads();
+            }
+            if (first.found && realpath(candidate, resolved) && selected_arm_path(resolved)) path = candidate;
+        } else if (!strchr(path, '/')) {
             /* An existing relative file, then the guest caller's runpaths,
              * then the native system leaf fallback. Keep the path policy of
              * each source image and open a cache fallback by absolute name. */
@@ -6396,7 +6468,14 @@ static void cfbundle_fn(hao_thread *t, bool many)
     uint64_t *x = t->cpu.x;
     bool was = t->guest_bundle_lookup, tsan = hao_tsan_ignore(t, false);
     t->guest_bundle_lookup = true;
-    if (!many) x[0] = one ? (uint64_t)(uintptr_t)one((void *)(uintptr_t)x[0], (void *)(uintptr_t)x[1]) : 0;
+    void *value = NULL;
+    bool (*lookup)(void *, void *, void **, bool) = NULL;
+    if (dyld_get_active_platform() == PLATFORM_MACCATALYST)
+        lookup = dlsym(RTLD_MAIN_ONLY, "hao_ipa_bundle_functions");
+    if (lookup && lookup((void *)(uintptr_t)x[0], (void *)(uintptr_t)x[1],
+                         many ? (void **)(uintptr_t)hao_tbi(x[2]) : &value, many)) {
+        if (!many) x[0] = (uintptr_t)value;
+    } else if (!many) x[0] = one ? (uint64_t)(uintptr_t)one((void *)(uintptr_t)x[0], (void *)(uintptr_t)x[1]) : 0;
     else if (list) list((void *)(uintptr_t)x[0], (void *)(uintptr_t)x[1], (void **)(uintptr_t)hao_tbi(x[2]));
     t->guest_bundle_lookup = was;
     hao_tsan_ignore(t, tsan);

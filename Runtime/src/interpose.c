@@ -311,6 +311,8 @@ static void trap_gvar(hao_thread *t, uint64_t idx)
 typedef struct { const char *name; const char *enc; } sigdb_ent;
 #define AUDIT_TOKEN "{?=[8I]}"   /* audit_token_t: 32 bytes, by reference on arm64, on the stack on x86_64 */
 static const sigdb_ent sigdb[] = {
+    /* iPhoneOS packs the two stack GLenum arguments into the same word. */
+    {"_CVOpenGLESTextureCacheCreateTextureFromImage", "i^v^v^v^vIiiiIIQ^v"},
     /* malloc/malloc.h: five size_t fields, ARM sret in x8. */
     {"_mstats", "{mstats=QQQQQ}"},
     /* libc++ fpos<mbstate_t> is a 136-byte, 8-aligned by-value object.
@@ -1095,10 +1097,19 @@ void hao_tlv_setup(hao_image *img)
 bool hao_signal_interpose(const char *name, uint64_t *addr);
 
 static long find_sigdb(const char *name);   /* below, with the other name indexes */
+static const char *sorted_enc(const sigdb_ent *t, size_t n, const char *name);
+extern uint32_t dyld_get_active_platform(void);
+static const sigdb_ent ipa_sigdb[] = {
+#include "ipa_signatures.inc"
+};
 
 /* aggregate signature of an imported C function, or NULL */
 const char *hao_sigdb_enc(const char *name)
 {
+    if (dyld_get_active_platform() == PLATFORM_MACCATALYST) {
+        const char *enc = sorted_enc(ipa_sigdb, sizeof ipa_sigdb / sizeof *ipa_sigdb, name);
+        if (enc) return enc;
+    }
     long k = find_sigdb(name);
     return k < 0 ? NULL : sigdb[k].enc;
 }
@@ -1397,6 +1408,8 @@ const char *hao_stackargs_enc(const char *name)
 
 void hao_tables_names(hao_name_fn cb, void *ctx)
 {
+    if (dyld_get_active_platform() == PLATFORM_MACCATALYST)
+        for (size_t k = 0; k < sizeof ipa_sigdb / sizeof *ipa_sigdb; k++) cb(ipa_sigdb[k].name, ctx);
     for (size_t k = 0; k < sizeof stackargs / sizeof *stackargs; k++) cb(stackargs[k].name, ctx);
     for (size_t k = 0; sigdb[k].name; k++) cb(sigdb[k].name, ctx);
     for (size_t k = 0; k < sizeof narrowrets / sizeof *narrowrets; k++) cb(narrowrets[k].name, ctx);
@@ -1407,8 +1420,8 @@ int hao_tables_plan(const char *name, char *kind, const char **enc)
 {
     const char *e = sorted_enc(stackargs, sizeof stackargs / sizeof *stackargs, name);
     if (e) { *kind = 'A'; *enc = e; return HAO_BRS_STACKARGS; }
-    long k = find_sigdb(name);
-    if (k >= 0) { *kind = 'A'; *enc = sigdb[k].enc; return HAO_BRS_SIGDB; }   /* the signature path converts the result too */
+    e = hao_sigdb_enc(name);
+    if (e) { *kind = 'A'; *enc = e; return HAO_BRS_SIGDB; }   /* the signature path converts the result too */
     char nk = hao_narrowret_kind_for_name(name);
     if (nk) { *kind = nk; *enc = NULL; return HAO_BRS_NARROWRET; }
     return 0;
@@ -1444,6 +1457,8 @@ int hao_interpose_selfcheck(char *why, size_t n)
     int bad = 0;
     why[0] = 0;
 #define NOTE(...) do { if (!bad++) snprintf(why, n, __VA_ARGS__); } while (0)
+    for (size_t k = 1; k < sizeof ipa_sigdb / sizeof *ipa_sigdb; k++)
+        if (strcmp(ipa_sigdb[k - 1].name, ipa_sigdb[k].name) >= 0) NOTE("ipa_sigdb not sorted at %s", ipa_sigdb[k].name);
     for (size_t k = 1; k < sizeof stackargs / sizeof *stackargs; k++)
         if (strcmp(stackargs[k - 1].name, stackargs[k].name) >= 0) NOTE("stackargs not sorted at %s", stackargs[k].name);
     for (size_t k = 1; k < sizeof narrowrets / sizeof *narrowrets; k++)

@@ -1686,12 +1686,19 @@ static SEL sel_vwb, sel_vwt, sel_iwb, sel_gv, sel_gvs, sel_objctype;   /* NSValu
 static IMP imp_root_fts;
 static Class cls_invocation;
 static SEL bundle_is_loaded;
+static SEL bundle_main, device_feature_set;
+static id (*ipa_main_bundle)(void);
+static bool (*ipa_feature_supported)(id, uint64_t);
 static SEL workspace_open_app, layout_subtree;
 static void msgsend_init(void)   /* before the first guest objc_msgSend: its import's binding */
 {
     for (size_t k = 0; k < sizeof va_sels / sizeof *va_sels; k++)   /* published by sel_setarg's release below */
         __atomic_store_n(&va_sel_cache[k], sel_registerName(va_sels[k].sel), __ATOMIC_RELAXED);
     bundle_is_loaded = sel_registerName("isLoaded");
+    bundle_main = sel_registerName("mainBundle");
+    device_feature_set = sel_registerName("supportsFeatureSet:");
+    ipa_main_bundle = dlsym(RTLD_MAIN_ONLY, "hao_ipa_main_bundle");
+    ipa_feature_supported = dlsym(RTLD_MAIN_ONLY, "hao_ipa_feature_supported");
     workspace_open_app = sel_registerName("openApplicationAtURL:configuration:completionHandler:");
     layout_subtree = sel_registerName("layoutSubtreeIfNeeded");
     sel_fts = sel_registerName("forwardingTargetForSelector:");
@@ -2122,6 +2129,16 @@ static int msgsend(hao_thread *t, uint64_t kind)
     c->x[0] = (uint64_t)(uintptr_t)recv;
     uint64_t g = hao_guest_of_entry((uint64_t)(uintptr_t)imp);
     if (g) { c->pc = g; return MSG_GUEST; }     /* guest method: stay in translated code */
+    /* Keep UIKit's own launch bundle intact. Only guest messages see the
+     * flat device bundle or need the iOS Metal feature-set namespace. */
+    if (ipa_main_bundle && !kind && sel == bundle_main && recv == (id)objc_getClass("NSBundle")) {
+        c->x[0] = (uintptr_t)ipa_main_bundle();
+        return MSG_NATIVE;
+    }
+    if (ipa_feature_supported && !kind && sel == device_feature_set && ipa_feature_supported(recv, c->x[2])) {
+        c->x[0] = 1;
+        return MSG_NATIVE;
+    }
     if (sel == bundle_is_loaded && !kind) {
         Class bundle = objc_getClass("NSBundle");
         Class current = cls;

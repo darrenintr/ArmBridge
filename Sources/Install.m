@@ -2,6 +2,7 @@
 #import "Dock.h"
 #import "DiskImage.h"
 #import "Archive.h"
+#import "IPA.h"
 #import <mach-o/dyld.h>
 #import <sys/file.h>
 #import <stdio.h>
@@ -70,11 +71,26 @@ static NSError *prepareIPA(NSURL *payload, NSURL *resources, NSDictionary *info,
     // while the signed guest remains independently verifiable by HAO.
     NSFileManager *fm = NSFileManager.defaultManager;
     NSError *error = nil;
-    NSArray *items = [fm contentsOfDirectoryAtURL:child(payload, @"Contents/Resources")
-                      includingPropertiesForKeys:nil options:0 error:&error];
+    NSArray *items = [fm contentsOfDirectoryAtURL:payload includingPropertiesForKeys:nil options:0 error:&error];
     if (!items) return error;
+    NSSet *privateItems = [NSSet setWithArray:@[@"Info.plist", @"Frameworks", @"_CodeSignature",
+                                                 info[@"CFBundleExecutable"]]];
+    NSSet *companions = [NSSet setWithArray:@[@"plugins", @"extensions", @"watch", @"appclips"]];
     for (NSURL *item in items) {
+        if ([privateItems containsObject:item.lastPathComponent] || [item.pathExtension isEqual:@"dylib"] ||
+            [companions containsObject:item.lastPathComponent.lowercaseString]) continue;
         if (![fm copyItemAtURL:item toURL:child(resources, item.lastPathComponent) error:&error]) return error;
+    }
+    // A packaged app can use a generic build target as its directory name.
+    // The display name is metadata only. Never use it as a destination path.
+    for (NSString *key in @[@"CFBundleDisplayName", @"CFBundleName"]) {
+        NSString *title = info[key];
+        if ([title isKindOfClass:NSString.class] && title.length && title.length <= 255 &&
+            [title rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location == NSNotFound) {
+            outer[@"CFBundleDisplayName"] = title;
+            outer[@"CFBundleName"] = title;
+            break;
+        }
     }
     // Never import arbitrary launch settings, URL handlers or entitlements.
     for (NSString *key in @[@"UIApplicationSceneManifest", @"UIMainStoryboardFile", @"UIMainStoryboardFile~ipad",
@@ -83,8 +99,22 @@ static NSError *prepareIPA(NSURL *payload, NSURL *resources, NSDictionary *info,
                              @"BGTaskSchedulerPermittedIdentifiers", @"CFBundleDevelopmentRegion", @"CFBundleLocalizations"]) {
         if (info[key]) outer[key] = info[key];
     }
+    // Catalyst creates an iPad scene even for phone-only binaries. Use
+    // that build's phone-specific storyboard and orientation overrides.
+    NSArray *families = info[@"UIDeviceFamily"];
+    BOOL phoneOnly = [families containsObject:@1] && ![families containsObject:@2];
+    if (phoneOnly) {
+        for (NSString *key in @[@"UIMainStoryboardFile", @"UILaunchStoryboardName",
+                                 @"UISupportedInterfaceOrientations"]) {
+            id phone = info[[key stringByAppendingString:@"~iphone"]] ?: info[key];
+            if (!phone) continue;
+            outer[key] = phone;
+            [outer removeObjectForKey:[key stringByAppendingString:@"~ipad"]];
+        }
+    }
     outer[@"UIDeviceFamily"] = @[@2];
-    for (NSString *key in @[@"CFBundleIcons~ipad", @"CFBundleIcons"]) {
+    if ([info[@"NSSupportsLiveActivities"] isEqual:@YES]) outer[@"NSSupportsLiveActivities"] = @YES;
+    for (NSString *key in @[phoneOnly ? @"CFBundleIcons~iphone" : @"CFBundleIcons~ipad", @"CFBundleIcons"]) {
         NSDictionary *icons = info[key];
         if (![icons isKindOfClass:NSDictionary.class]) continue;
         NSDictionary *primary = icons[@"CFBundlePrimaryIcon"];
@@ -235,7 +265,7 @@ static NSError *assemble(NSURL *wrapper, Target *source, NSURL *tools, NSDiction
     NSMutableDictionary *generated = [receipt mutableCopy];
     if (!source.ios && (error = prepareServices(payload, tools, generated))) return error;
     if (!source.ios && (error = prepareHelpers(wrapper, payload, tools, receipt))) return error;
-    NSDictionary *pl = [NSDictionary dictionaryWithContentsOfURL:child(payload, @"Contents/Info.plist") error:&error];
+    NSDictionary *pl = [NSDictionary dictionaryWithContentsOfURL:child(payload, source.ios ? @"Info.plist" : @"Contents/Info.plist") error:&error];
     if (!pl) return error;
     NSMutableDictionary *outer = [@{
         @"CFBundleIdentifier":identifier(guest), @"CFBundleName":source.name,
@@ -342,7 +372,10 @@ static int install(Target *t, NSURL *dest, BOOL downloaded, BOOL automatic, NSNu
     if (!receipt || !host) return fail(@"安裝工具缺少已簽署的轉譯元件。", EX_CONFIG);
     [receipt addEntriesFromDictionary:@{@"Version":@1, @"Guest":guest, @"Payload":t.url.lastPathComponent,
                                        @"Host":host, @"Layout":@3}];
-    if (t.ios) receipt[@"iOS"] = @YES;
+    if (t.ios) {
+        receipt[@"iOS"] = @YES;
+        receipt[@"Layout"] = @4;
+    }
     if (keychainPolicy.boolValue) receipt[@"NoKeychainUI"] = @YES;
     dest = dest.URLByStandardizingPath;
     if (![standardURL(dest).path isEqual:dest.path] || [dest.pathComponents containsObject:@"Contents"] ||
@@ -487,15 +520,20 @@ int main(int argc, char **argv) {
                 return fail(@"安裝包內的程式名稱和套件說明不符。", EX_DATAERR);
             Target *t = [[Target alloc] initWithURL:app ios:ipa];
             if (ipa && t.valid) {
-                if (t.signedImage || downloaded || quarantine || hasQuarantine(app) || hasQuarantine(t.binary))
-                    return fail(@"只接受本機自行建置、未簽署且沒有下載隔離的開發版 IPA。", EX_DATAERR);
-                if (!inspect) {
-                    // Never replace a publisher signature. Only seal the new
-                    // private staging bundle; the input archive is read-only.
-                    NSError *issue = process(@"/usr/bin/codesign", @[@"--sign", @"-", @"--timestamp=none", app.path], NO);
-                    if (issue) return fail(issue.localizedDescription, EX_DATAERR);
-                    t = [[Target alloc] initWithURL:app ios:YES];
+                if (downloaded || quarantine || hasQuarantine(app) || hasQuarantine(t.binary))
+                    return fail(@"只接受本機自行建置且沒有下載隔離的開發版 IPA。", EX_DATAERR);
+                NSMutableDictionary *summary = inspect ? [t.summary mutableCopy] : nil;
+                NSError *issue = prepareDeviceCode(t, summary);
+                if (inspect) {
+                    if (issue) {
+                        summary[@"route"] = @"unsupported";
+                        summary[@"reason"] = issue.localizedDescription;
+                    }
+                    report(summary);
+                    return issue ? EX_DATAERR : 0;
                 }
+                if (issue) return fail(issue.localizedDescription, EX_DATAERR);
+                if (!t.signedImage) t = [[Target alloc] initWithURL:app ios:YES];
             }
             if (inspect) { report(t.summary); return t.valid ? 0 : EX_DATAERR; }
             if (!t.valid) return fail(t.message, automatic ? EX_TEMPFAIL : EX_DATAERR);

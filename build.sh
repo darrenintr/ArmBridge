@@ -28,10 +28,22 @@ sdk=$(xcrun --sdk macosx --show-sdk-path)
 catalyst=x86_64-apple-ios18.0-macabi
 xcrun swiftc -target "$catalyst" -sdk "$sdk" -parse-as-library -O -enable-library-evolution \
   -module-name MarketplaceKit -emit-object Sources/AppDistributor.swift -o build/AppDistributor.o
+xcrun swiftc -target "$catalyst" -sdk "$sdk" -parse-as-library -O -enable-library-evolution \
+  -module-name ActivityKit -emit-object Sources/LocalActivities.swift -o build/LocalActivities.o
+video=()
+if [[ -n "${ARMBRIDGE_RED_NAVI_SOURCE:-}" ]]; then
+  rn="$ARMBRIDGE_RED_NAVI_SOURCE"
+  clang -target "$catalyst" -isysroot "$sdk" -O2 -fvisibility=hidden \
+    -I"$rn/RedNaviVideo" -I"$rn/build/ffmpeg-video/include" -I"$rn/build/toolchain/vulkan-headers/include" \
+    -c Sources/DeviceVCN.c -o build/DeviceVCN.o
+  video=(build/DeviceVCN.o Sources/DeviceVideo.m -framework VideoToolbox -framework CoreMedia)
+fi
 clang -target "$catalyst" -isysroot "$sdk" -O2 -fobjc-arc -Wall -Wextra -Wno-unused-function \
   -F"$sdk/System/iOSSupport/System/Library/Frameworks" -L"$sdk/System/iOSSupport/usr/lib" \
   -L"$sdk/usr/lib/swift" -framework Foundation -framework Security -framework UIKit \
-  Sources/IPAHost.m build/AppDistributor.o -Lbuild/bin -lhao -lhao_identity \
+  -framework Metal -framework OpenGL -framework CoreVideo -framework CoreFoundation -framework CoreGraphics -framework QuartzCore \
+  Sources/IPAHost.m Sources/DeviceGL.m Sources/DeviceGLMetal.m Sources/DeviceGLExtensions.S Sources/DeviceGLFixed.c Sources/DeviceGLView.m \
+  ${video[@]+"${video[@]}"} build/AppDistributor.o build/LocalActivities.o -Lbuild/bin -lhao -lhao_identity \
   -Wl,-rpath,@executable_path/../Helpers -Wl,-export_dynamic -o build/bin/ArmBridgeIPA
 cp Tools/unpack.py build/bin/unpack.py
 for name in armbridge armbridge-watch armbridge-run ArmBridgeHost ArmBridgeIPA ArmBridgeXPC; do

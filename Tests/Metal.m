@@ -1,5 +1,8 @@
 #import <Foundation/Foundation.h>
+#import <TargetConditionals.h>
+#if TARGET_OS_OSX
 #import <IOKit/IOKitLib.h>
+#endif
 #import <Metal/Metal.h>
 #include <dlfcn.h>
 #include <objc/runtime.h>
@@ -14,6 +17,7 @@ static void require(BOOL passed, NSString *operation, NSError *error) {
     }
 }
 
+#if TARGET_OS_OSX
 @protocol RedNaviOffscreenDevice <MTLDevice>
 - (instancetype)initWithAcceleratorPort:(io_service_t)port;
 @end
@@ -39,6 +43,14 @@ static id<MTLDevice> openDevice(BOOL offscreen) {
     require(device != nil, @"open offscreen device", nil);
     return device;
 }
+#else
+static id<MTLDevice> openDevice(BOOL offscreen) {
+    require(!offscreen, @"expected system Metal on iOS", nil);
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    require(device != nil, @"MTLCreateSystemDefaultDevice", nil);
+    return device;
+}
+#endif
 
 static void compute(id<MTLDevice> device, id<MTLCommandBuffer> commands,
                     id<MTLLibrary> library, id<MTLBuffer> output) {
@@ -189,7 +201,15 @@ int metalProbe(const char *libraryPath, BOOL offscreen, BOOL report) {
     return EXIT_SUCCESS;
 }
 
-#ifndef METAL_HOST
+#if TARGET_OS_IOS
+int main(void) {
+    @autoreleasepool {
+        NSString *path = [NSBundle.mainBundle pathForResource:@"Shaders" ofType:@"metallib"];
+        require(path != nil, @"bundled iOS shader library", nil);
+        return metalProbe(path.fileSystemRepresentation, NO, YES);
+    }
+}
+#elif !defined(METAL_HOST)
 int main(int argc, char **argv) {
     if (argc == 2)
         return metalProbe(argv[1], NO, YES);

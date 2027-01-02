@@ -82,7 +82,7 @@ static NSDictionary *admit(Target *t, BOOL fromDownload, NSError **failure) {
         return nil;
     }
     if (t.ios && (hosted || team.length || !(flags & 2) || fromDownload)) {
-        *failure = problem(@"只支援本機未簽署、沒有額外權限的 iOS 開發版本。");
+        *failure = problem(@"只支援自行建置、未簽署或使用本機臨時簽章且沒有額外權限的 iOS 開發版本。");
         return nil;
     }
     if (hosted && (flags != 0x10000 || !team.length ||

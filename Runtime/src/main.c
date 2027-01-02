@@ -898,7 +898,7 @@ static int aot_main(int argc, char **argv)
 
 /* Explicit developer mode only: this root selects library representation,
  * never kernel identity. Canonical paths keep aliases outside the domain. */
-static const char *cli_app_domain(int fd, const char *path, char root[1024])
+static const char *cli_app_domain(int fd, const char *path, char root[1024], bool allow_flat)
 {
     struct stat st;
     char canonical[PATH_MAX];
@@ -906,6 +906,15 @@ static const char *cli_app_domain(int fd, const char *path, char root[1024])
         return "cannot identify untouched app executable";
     if (!(st.st_mode & 0111) || access(canonical, X_OK)) return "untouched app file is not executable";
     const char *end = strstr(canonical, ".app/Contents/");
+    /* Flat iPhoneOS bundles keep Frameworks alongside the main executable.
+     * Select the immediate parent, never the enclosing Catalyst host or its
+     * Helpers directory. Only the IPA entry and non-executing preflight
+     * accept this layout. */
+    const char *parent = strrchr(canonical, '/');
+    if (parent && parent - canonical > 4 && !memcmp(parent - 4, ".app", 4)) {
+        if (!allow_flat) return "launch flat iPhoneOS bundles with the Catalyst host";
+        end = parent - 4;
+    }
     if (!end) return "--arm-app requires an executable inside an application bundle";
     /* A generated Intel bundle may carry its own unmodified ARM app.
      * Keep the Intel helpers outside the guest library domain. */
@@ -992,7 +1001,7 @@ static bool noninteractive_keychain(void)
 /* Capability, not authority: an older runtime's argument parser cannot
  * consume the identity library's early routed-argument snapshot. */
 const int hao_cli_routed_start_version = 1;
-static int run_cli_image(int argc, char **argv, char **envp, const char *path, const char *cli_flags);
+static int run_cli_image(int argc, char **argv, char **envp, const char *path, const char *cli_flags, bool ipa);
 
 /* LaunchServices supplies Catalyst's scene connection at launch. No exec,
  * argument routing or environment-selected guest is valid for this host. */
@@ -1002,10 +1011,14 @@ int hao_ipa_main(int argc, char **argv, bool no_keychain_ui)
     if (argc < 1 || !argv[0] || argv[0][0] != '/' || strlen(argv[0]) >= PATH_MAX) return 126;
     if (plain_tags() != 1)
         return refuse(argv[0], "launch the installed IPA with Finder or armbridge open");
+    /* IPAHost has already verified the embedded Swift helper. Load it with
+     * the other host components before entering guest dependency routing. */
+    if (!hao_swift_helper("hao_swift_get_va_list"))
+        return refuse(argv[0], "missing Swift compatibility runtime");
     unsetenv("HAO_FLAGS");
     unsetenv("HAO_ROUTED_PATH");
     unsetenv("HAO_ROUTED_ARGV0");
-    return run_cli_image(argc, argv, *_NSGetEnviron(), argv[0], no_keychain_ui ? "ak" : "a");
+    return run_cli_image(argc, argv, *_NSGetEnviron(), argv[0], no_keychain_ui ? "ak" : "a", true);
 }
 
 int hao_cli_main(int argc, char **argv, char **envp)
@@ -1089,10 +1102,10 @@ int hao_cli_main(int argc, char **argv, char **envp)
         perror("hao: re-exec");
         return 126;
     }
-    return run_cli_image(argc, argv, envp, path, routed ? NULL : getenv("HAO_EXEC_FLAGS"));
+    return run_cli_image(argc, argv, envp, path, routed ? NULL : getenv("HAO_EXEC_FLAGS"), false);
 }
 
-static int run_cli_image(int argc, char **argv, char **envp, const char *path, const char *cli_flags)
+static int run_cli_image(int argc, char **argv, char **envp, const char *path, const char *cli_flags, bool ipa)
 {
     char guest_path[1100];
     snprintf(guest_path, sizeof guest_path, "%s", path);
@@ -1128,7 +1141,7 @@ static int run_cli_image(int argc, char **argv, char **envp, const char *path, c
     char app_root[1024] = "";
     if (arm_app) {
         const char *why = cli_app_injected(*_NSGetEnviron()) ? "--arm-app does not support DYLD environment overrides" :
-                          cli_app_domain(fd, guest_path, app_root);
+                          cli_app_domain(fd, guest_path, app_root, ipa || (check_only && !hosted));
         if (why) { close(fd); return refuse(guest_path, "%s", why); }
     }
     if (arm_cli && (arm_app || cli_app_injected(*_NSGetEnviron()))) {
