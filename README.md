@@ -16,7 +16,8 @@
 
 ## Finder、Dock 與安裝路徑
 
-- 在 Finder 選一個受信任的 App、DMG、ZIP 或本機開發版 IPA，右鍵選「服務」裡的「使用 ArmBridge 安裝並開啟」。系統服務會使用相同的檢查流程。只有明確選用這個動作或 `armbridge open` 才會在安裝後直接開啟。
+- 已執行 `./build.sh` 和 `./Tools/enable.sh` 後，可用 `./Tools/enable-ipa.sh` 把 ArmBridge 設為目前使用者的 IPA 預設程式。在 Finder 雙擊 `.ipa` 即可檢查、安裝並開啟。首次開啟下載檔會要求確認信任，失敗時顯示原因。[使用方式及限制](Documentation/IPA.md#在-finder-雙擊-ipa)
+- 也可在 Finder 選一個受信任的 App、DMG、ZIP 或 IPA，右鍵選「服務」裡的「使用 ArmBridge 安裝並開啟」。已安裝雙擊入口時，IPA 會交給同一入口處理。
 - 把純 ARM 的 `.app` 直接複製到 `~/Applications/ArmBridge` 時，監察服務會在複製完成、簽章檢查通過後把它換成同名相容版。等候安裝完成才雙擊。這條路徑會將原件保存在同一層的隱藏 `.armbridge-saved-*` 目錄，請保留它，以便還原。若已有同名原件備份，服務會保留現狀。
 - 想保留來源路徑不變，請使用 `Install` 收件夾。外面的 `/Applications` 和 `~/Applications` 也只會建立額外一份相容版。
 - Dock 請釘選 `~/Applications/ArmBridge` 裡的相容版。安裝、更新或啟動時，ArmBridge 會檢查對應的釘選。若指向內層 ARM 原件或書籤失效，會核對簽章、備份該項目，再於原位重建釘選。安裝時也會處理指向本次安裝來源且簽章吻合的釘選。備份位於 `~/Library/Application Support/ArmBridge/Dock Backups`。
@@ -98,10 +99,10 @@ brew --version
 | 含單一頂層 App 的 DMG | 在私有目錄唯讀掛載，完成後卸載，略過連結 |
 | 同一開發者簽署的直接內附 Helpers App | 獨立驗證，為支援的 ARM 輔助程式建立相容入口 |
 | 多個頂層 App、需輸入密碼或接受條款的 DMG | 請先在 Finder 處理，再把需要的 App 放入 Install |
-| 本機未簽署的 iPhoneOS ARM64 IPA | 實驗性支援單一主程式，以 iPad 介面啟動。略過 PlugIns，不支援內附 Frameworks |
-| PKG、App Store 或已簽署的 IPA、加密執行檔、要求 App Sandbox 或無法保留的限制 | 不自動轉譯 |
+| 本機未簽署或具有效臨時簽章的 iPhoneOS 開發版 IPA | 實驗性支援 ARM64、ARM64e 和兩者合併的主程式、內附的平面 framework 及 dylib。iPhone 和 iPad App 均以 Catalyst 的 iPad 介面開啟 |
+| PKG、App Store 發行版、含描述檔的 IPA、加密執行檔、要求 App Sandbox 或無法保留的限制 | 不自動轉譯 |
 
-**IPA 只供自己建置的受信任程式測試。** 相容版使用目前 Mac 使用者的權限，沒有 iOS App 沙盒。ArmBridge 保留來源 IPA，只在私人暫存目錄整理資源並簽署開發副本。從 Finder 或 `armbridge open` 啟動，讓系統建立 UIKit 視窗。詳見[建置方法、已驗證項目和限制](Documentation/IPA.md)。
+**IPA 只供自己建置的受信任程式測試。** 相容版使用目前 Mac 使用者的權限，沒有 iOS App 沙盒。ArmBridge 保留來源 IPA 和原有的本機臨時簽章，只在私人暫存目錄簽署未簽署的開發副本。`armbridge inspect Example.ipa` 可列出裝置類型、簽署狀態和內附程式庫。詳見[建置方法、已驗證項目和限制](Documentation/IPA.md)。
 
 相容版使用獨立的套件識別碼和本機簽章。Mac App 原版或 IPA 開發副本保存在相容版的 `Contents/Resources/ArmBridgeOriginal`。Mac App 保留發行者簽章。下載的 Mac App 須通過 macOS 評估。啟動前再次驗證內層程式和四個執行元件。發行者的帳戶權限、鑰匙圈群組以及系統授權不會轉授給轉譯器。只安裝信任的來源，請勿移除隔離屬性或關閉系統保護。
 
@@ -154,7 +155,7 @@ macOS 會按程式的簽署身分核對隱私授權。ArmBridge 相容版與內�
 
 執行 `./Tools/disable.sh` 會卸載個人 LaunchAgent 並移除對應 plist。已安裝的程式、Install 內的原件和工具會保留。可用 `./Tools/enable.sh` 恢復。兩者都毋須重新啟動。
 
-可用 `./Tools/enable-service.sh --disable` 移除 Finder 服務，並用 `./Tools/commands.sh --disable` 移除終端入口。先解除已登記的 CLI 別名，並按需要還原原位安裝的 App。
+可用 `./Tools/enable-ipa.sh --restore-default` 將 IPA 交回系統的 iOS App 安裝程式，再移走 `~/Applications/ArmBridge.app`。可用 `./Tools/enable-service.sh --disable` 移除 Finder 服務，並用 `./Tools/commands.sh --disable` 移除終端入口。先解除已登記的 CLI 別名，並按需要還原原位安裝的 App。
 
 如需完整移除，先停用檔案監察和已啟用的 Homebrew 分流，然後在 Finder 檢查並移走要保留的原檔，再刪除不需要的相容版及 `~/Library/Application Support/ArmBridge`。本專案不會自動刪除應用程式個人資料。
 

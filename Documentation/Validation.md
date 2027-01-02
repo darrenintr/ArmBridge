@@ -137,6 +137,14 @@ vk="$bundle/Contents/Resources/vk"
 RN_METAL_COMPUTE=1 REDNAVI_OFFSCREEN_BUNDLE="$bundle" RN_VK_DIR="$vk" RN_AIR_TRANSLATOR_DIR="$vk" ./Tests/Metal.sh
 ```
 
+## 2027-01-02　系統 Metal 裝置與 ARM64 IPA
+
+在 Intel macOS 26.7.4、RX 7600 上，原生程式能建立命令佇列時，舊版轉譯程式仍會取得空裝置。原生 CoreFoundation 載入 GPU 外掛時，轉譯引擎誤把驅動當作 ARM 程式庫。修正後由 dyld 按需載入 `/Library/GPUBundles` 下的原生驅動，以及該驅動在同一套件內開啟的相依檔案。檔案和各層目錄必須由 root 擁有並通過寫入權限檢查。App 直接呼叫 `dlopen`、App 內嵌程式庫和僅有 ARM 切片的外掛沿用原有規則。
+
+未設定 `REDNAVI_OFFSCREEN_BUNDLE` 時，`Tests/Metal.sh` 比較原生 x86_64 與 ARM64 Mac 程式。有 iPhoneOS SDK 且引擎旁有安裝工具時，測試會另建一份包含 iOS 著色器的 ARM64 IPA，透過 LaunchServices 啟動並核對輸出。本機三者均算出 32 筆結果，總和 13936，讀回的 16 個繪圖像素與 48 個清除像素全部正確，完成回呼也有觸發。`Tests/NativePlugin.sh` 可獨立檢查呼叫來源和路徑限制。
+
+另以 UIKit 測試 IPA 驗證 `CAMetalLayer` 能取得 128 × 128 drawable 並完成提交。呈現回呼的時間戳為零，無法據此推算螢幕幀率。若原生測試同樣無法分配顯存，須先確認主機 Metal 能建立裝置，再比較轉譯結果。
+
 ## Dock 圖示回歸測試
 
 舊版只在啟動後嘗試設定一次圖示。效能測試版曾漏載這段程式，退出後也觀察到 Dock 沿用舊釘選的禁止標記。這次同時測試執行中的圖示與結束後的釘選。
