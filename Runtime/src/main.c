@@ -79,6 +79,13 @@ static void print_stats(void)
             (unsigned long long)hao_threads_freed);
     fprintf(stderr, "hao-native: cache_writes=%u victim_hits=%llu\n",
             t->ncache_wseq, (unsigned long long)t->ncache_victim_hits);
+    fprintf(stderr, "hao-swift-fast: projections=%llu tag_calls=%llu settled_calls=%llu witness_regs=%llu view_calls=%llu text_calls=%llu word_calls=%llu\n",
+            (unsigned long long)t->swift_projections, (unsigned long long)t->swift_tag_calls,
+            (unsigned long long)t->swift_settled_calls, (unsigned long long)t->swift_witness_regs,
+            (unsigned long long)t->swift_view_calls, (unsigned long long)t->swift_text_calls,
+            (unsigned long long)t->swift_word_calls);
+    fprintf(stderr, "hao-swift-arc: copy=%llu destroy=%llu\n",
+            (unsigned long long)t->swift_arc_copy, (unsigned long long)t->swift_arc_destroy);
     if (hao_use_jit) hao_jit_stats();
     hao_blocks_stats();
     hao_fnslots_stats();
@@ -1541,8 +1548,10 @@ static int run_guest(const char *path, int fd, hao_slice *mapped, const char *ma
             fprintf(stderr, "hao: cannot start AOT launcher: %s\n", strerror(spawned));
         }
     }
-    extern void hao_app_setup(const char *guest, const char *app_root, bool prefetch, bool stats);
-    if (hao_app_domain_root[0]) hao_app_setup(real, hao_app_domain_root, !hao_opt.no_ui_prefetch, hao_opt.stats);
+    extern void hao_app_setup(const char *guest, const char *app_root, bool prefetch, bool stats, bool editor);
+    if (hao_app_domain_root[0])
+        hao_app_setup(real, hao_app_domain_root, !hao_opt.no_ui_prefetch, hao_opt.stats,
+                      img->imports_hosting_view && img->imports_text_view);
     hao_phase("main");
     uint64_t args[4] = {(uint64_t)argc, (uint64_t)(uintptr_t)argv, (uint64_t)(uintptr_t)envp, (uint64_t)(uintptr_t)g_apple};
     uint64_t rc = hao_call_guest(hao_current(), img->entry, args, 4);

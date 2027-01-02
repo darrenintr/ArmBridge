@@ -228,16 +228,71 @@ private func measureReflow(_ count: Int, newline: Bool) {
 
 // Measure elapsed time and main-thread CPU separately. Keep the first
 // interaction (including first-use translation) out of the warm percentiles.
+private struct LayoutSample {
+    let size: CGSize
+    let laidOut: UInt64
+    let fitted: UInt64
+    #if INTERACTION_PHASE_COUNTERS
+    let beforeLayout, beforeFit, afterFit: interaction_counts
+    let subtreeCPU, fitCPU: UInt64
+    #endif
+
+    @MainActor
+    init(_ host: NSView, trace: Bool) {
+        #if INTERACTION_PHASE_COUNTERS
+        beforeLayout = read_interaction_counts()
+        let threadStart = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+        #endif
+        host.layoutSubtreeIfNeeded()
+        laidOut = trace ? now() : 0
+        #if INTERACTION_PHASE_COUNTERS
+        let threadFit = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+        beforeFit = read_interaction_counts()
+        #endif
+        size = host.fittingSize
+        fitted = trace ? now() : 0
+        #if INTERACTION_PHASE_COUNTERS
+        subtreeCPU = threadFit - threadStart
+        fitCPU = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - threadFit
+        afterFit = read_interaction_counts()
+        #endif
+    }
+}
+
 private struct InteractionSamples {
     let trace = CommandLine.arguments.contains("--trace-stalls")
     private let drainPools = CommandLine.arguments.contains("--drain-pools")
     private let startRole: Int32?
     private var elapsed = [UInt64]()
     private var cpu = [UInt64]()
-    private var phases = [(input: UInt64, update: UInt64, layout: UInt64, history: Bool)]()
-    private var stalls = [(index: Int, start: UInt64, input: UInt64?, update: UInt64?)]()
+    private var phases = [(start: UInt64, input: UInt64, update: UInt64, subtree: UInt64, fit: UInt64, cleanup: UInt64, shift: Int)]()
+    #if INTERACTION_COUNTERS
+    private var work = [interaction_counts]()
+    private var prior = interaction_counts()
+    #if INTERACTION_PHASE_COUNTERS
+    private var layoutWork = [(subtree: interaction_counts, fit: interaction_counts, subtreeCPU: UInt64, fitCPU: UInt64)]()
+    #endif
+
+    private func difference(_ high: interaction_counts, _ low: interaction_counts) -> interaction_counts {
+        require(low.instructions > 0 && low.cycles > 0 && high.instructions >= low.instructions &&
+                high.cycles >= low.cycles && high.cpu_ticks >= low.cpu_ticks, "process counters unavailable")
+        return interaction_counts(instructions: high.instructions - low.instructions,
+                                  cycles: high.cycles - low.cycles, cpu_ticks: high.cpu_ticks - low.cpu_ticks)
+    }
+    #endif
+
+    @inline(__always)
+    mutating func startCPU() -> UInt64 {
+        #if INTERACTION_COUNTERS
+        prior = read_interaction_counts()
+        #endif
+        return clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+    }
+
     private var first: UInt64 = 0
+    private var firstEnd: UInt64 = 0
     private var firstCPU: UInt64 = 0
+    private var sampleStart: UInt64 = 0
     private var firstEdit: (insert: UInt64, update: UInt64)?
 
     init(count: Int) {
@@ -250,6 +305,12 @@ private struct InteractionSamples {
         }
         elapsed.reserveCapacity(count)
         cpu.reserveCapacity(count)
+        #if INTERACTION_COUNTERS
+        work.reserveCapacity(count)
+        #if INTERACTION_PHASE_COUNTERS
+        layoutWork.reserveCapacity(count)
+        #endif
+        #endif
         if trace { phases.reserveCapacity(count) }
     }
 
@@ -261,32 +322,67 @@ private struct InteractionSamples {
     }
 
     mutating func record(_ step: Int, _ start: UInt64, _ threadStart: UInt64,
-                         inserted: UInt64? = nil, updated: UInt64? = nil, history: Bool = false) {
+                         inserted: UInt64?, updated: UInt64?, layout: LayoutSample, shift: Int = 0) {
         let duration = now() - start
         let cost = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - threadStart
+        #if INTERACTION_COUNTERS
+        if step >= warmup {
+            let high = read_interaction_counts()
+            work.append(difference(high, prior))
+            #if INTERACTION_PHASE_COUNTERS
+            layoutWork.append((difference(layout.beforeFit, layout.beforeLayout),
+                               difference(layout.afterFit, layout.beforeFit), layout.subtreeCPU, layout.fitCPU))
+            #endif
+        }
+        #endif
         if step == 0 {
             first = duration
+            firstEnd = start + duration
             firstCPU = cost
             if let inserted, let updated { firstEdit = (inserted - start, updated - inserted) }
         }
+        if step == warmup - 1 && CommandLine.arguments.contains("--sync-samples") {
+            // Outside both the first edit and the steady-state sample.
+            // The shell connects the two children with a pair of FIFOs.
+            var byte: UInt8 = 1
+            var peer = pollfd(fd: 3, events: Int16(POLLIN), revents: 0)
+            require(Darwin.write(4, &byte, 1) == 1 && poll(&peer, 1, 10_000) == 1 &&
+                    Darwin.read(3, &byte, 1) == 1 && byte == 1, "peer did not finish warmup")
+        }
+        if step == warmup { sampleStart = start }
         if step >= warmup {
             if trace, let inserted, let updated {
-                phases.append((inserted - start, updated - inserted, duration - (updated - start), history))
-            }
-            if trace && duration >= stallThreshold {
-                stalls.append((elapsed.count, start, inserted, updated))
+                // Keep the start clock instead of the redundant sum of the last
+                // three intervals. No extra clock reads or separate stall buffer.
+                phases.append((start, inserted - start, updated - inserted,
+                               layout.laidOut - updated, layout.fitted - layout.laidOut,
+                               duration - (layout.fitted - start), shift))
             }
             elapsed.append(duration)
             cpu.append(cost)
         }
     }
 
-    func finish(_ name: String, _ checksum: UInt64, preparation: UInt64? = nil) {
+    func finish(_ name: String, _ checksum: UInt64, preparation: UInt64? = nil,
+                typingSequence: [String]? = nil, firstWrap: Int? = nil) {
+        // As before, inclusive layout includes fitting and leaving the
+        // closure (including the optional autorelease pool).
+        func layout(_ i: Int) -> UInt64 { elapsed[i] - phases[i].input - phases[i].update }
+        var tail = [Int]()
         let sorted = cpu.sorted()
         func us(_ ns: UInt64) -> String { String(format: "%.3f", Double(ns) / 1000) }
         func percentile(_ p: Int) -> String { us(sorted[(p * sorted.count + 99) / 100 - 1]) }
         var detail = " first_us=\(us(first)) cpu_p50_us=\(percentile(50)) cpu_p95_us=\(percentile(95)) cpu_p99_us=\(percentile(99))"
         detail += " first_cpu_us=\(us(firstCPU))"
+        // Defer environment lookup until the run is over. Reuse the end
+        // of step zero so the launch metric adds no clock reads to it.
+        if let raw = getenv("INTERACTION_EXEC_NS") {
+            guard let exec = UInt64(String(cString: raw)), exec <= firstEnd else {
+                print("FAIL: invalid exec timestamp")
+                exit(EXIT_FAILURE)
+            }
+            detail += " launch_to_first_us=\(us(firstEnd - exec))"
+        }
         if let preparation {
             detail += " prepare_input_us=\(us(preparation)) prepare_plus_first_us=\(us(preparation + first))"
         }
@@ -297,20 +393,95 @@ private struct InteractionSamples {
         // Include short hitches in the phase breakdown. The old slow-step
         // threshold is substantially above a typical typing P99.
         if trace && phases.count == elapsed.count {
-            func p99(_ values: [UInt64]) -> String {
-                us(values.sorted()[(values.count * 99 + 99) / 100 - 1])
+            detail += " sample_start_ns=\(sampleStart)"
+            func cutoff(_ values: [UInt64]) -> UInt64 {
+                values.sorted()[(values.count * 99 + 99) / 100 - 1]
+            }
+            func p99(_ values: [UInt64]) -> String { us(cutoff(values)) }
+            // Marginal percentiles can belong to unrelated edits. Report
+            // the actual phases of the first edit at the wall P99 cutoff,
+            // plus how often the phase tails overlap the wall tail. No
+            // extra clocks, logging or sorting in the measured loop.
+            func phaseOverlap(_ prefix: String, _ group: [Int], _ threshold: UInt64, _ slow: [Int]) -> String {
+                guard let i = group.first(where: { elapsed[$0] == threshold }) else { return "" }
+                let fit = cutoff(group.map { phases[$0].fit })
+                let subtree = cutoff(group.map { phases[$0].subtree })
+                let p = phases[i]
+                return " \(prefix)_subtree_p99_us=\(us(subtree)) \(prefix)_fit_p99_us=\(us(fit))" +
+                    " \(prefix)_at_p99_step=\(i + warmup) \(prefix)_at_p99_cpu_us=\(us(cpu[i]))" +
+                    " \(prefix)_at_p99_subtree_us=\(us(p.subtree)) \(prefix)_at_p99_fit_us=\(us(p.fit))" +
+                    " \(prefix)_wall_fit_overlap=\(slow.count { phases[$0].fit >= fit })" +
+                    " \(prefix)_wall_subtree_overlap=\(slow.count { phases[$0].subtree >= subtree })"
             }
             detail += " input_p99_us=\(p99(phases.map { $0.input })) update_p99_us=\(p99(phases.map { $0.update }))"
-            detail += " layout_p99_us=\(p99(phases.map { $0.layout }))"
-            let changes = phases.indices.filter { phases[$0].history }
+            detail += " layout_p99_us=\(p99(phases.indices.map(layout)))"
+            detail += " subtree_p99_us=\(p99(phases.map { $0.subtree })) fit_p99_us=\(p99(phases.map { $0.fit }))"
+            detail += " cleanup_p99_us=\(p99(phases.map { $0.cleanup }))"
+            if let step = firstWrap, phases.indices.contains(step - warmup) {
+                detail += " first_wrap_step=\(step) first_wrap_us=\(us(elapsed[step - warmup]))"
+                detail += " first_wrap_subtree_us=\(us(phases[step - warmup].subtree))"
+            }
+            // Report insertions on the new line separately. Classify after
+            // timing, excluding the newline itself and the deletion half.
+            if let chars = typingSequence, let newline = chars.firstIndex(of: "\n") {
+                func onNewLine(_ i: Int) -> Bool {
+                    let index = (i + warmup) % (2 * chars.count)
+                    return index > newline && index < chars.count
+                }
+                let breaks = phases.indices.filter { ($0 + warmup) % (2 * chars.count) == newline }
+                if !breaks.isEmpty {
+                    detail += " newline_steps=\(breaks.count) newline_p99_us=\(p99(breaks.map { elapsed[$0] }))"
+                    detail += " newline_subtree_p99_us=\(p99(breaks.map { phases[$0].subtree }))"
+                }
+                let threshold = cutoff(elapsed)
+                tail = phases.indices.filter { elapsed[$0] >= threshold }
+                detail += " tail_steps=\(tail.count)"
+                let after = phases.indices.filter(onNewLine)
+                detail += " after_newline_steps=\(after.count)"
+                if !after.isEmpty {
+                    detail += " after_newline_tail_steps=\(tail.count(where: onNewLine))"
+                    let limit = cutoff(after.map { elapsed[$0] })
+                    let slow = after.filter { elapsed[$0] >= limit }
+                    detail += " after_newline_p99_us=\(us(limit)) after_newline_wall_tail_steps=\(slow.count)"
+                    detail += " after_newline_cpu_p99_us=\(p99(after.map { cpu[$0] }))"
+                    detail += " after_newline_input_p99_us=\(p99(after.map { phases[$0].input }))"
+                    detail += phaseOverlap("after_newline", after, limit, slow)
+                    detail += " after_newline_cleanup_p99_us=\(p99(after.map { phases[$0].cleanup }))"
+                    let other = phases.indices.filter { !onNewLine($0) }
+                    if !other.isEmpty { detail += " other_p99_us=\(p99(other.map { elapsed[$0] }))" }
+                }
+            }
+            let changes = phases.indices.filter { phases[$0].shift != 0 }
             if !changes.isEmpty {
-                detail += " history_steps=\(changes.count) history_p99_us=\(p99(changes.map { elapsed[$0] }))"
+                let threshold = cutoff(changes.map { elapsed[$0] })
+                tail = changes.filter { elapsed[$0] >= threshold }
+                detail += " history_steps=\(changes.count) history_p99_us=\(us(threshold)) history_tail_steps=\(tail.count)"
+                detail += phaseOverlap("history", changes, threshold, tail)
+                // Prepending and appending a row exercise different ForEach
+                // updates. Keep both directions in the original distribution.
+                for (side, prepend) in [("prepend", true), ("append", false)] {
+                    let steps = changes.filter { (phases[$0].shift < 0) == prepend }
+                    if steps.isEmpty { continue }
+                    detail += " \(side)_steps=\(steps.count) \(side)_p99_us=\(p99(steps.map { elapsed[$0] }))"
+                    detail += " \(side)_subtree_p99_us=\(p99(steps.map { phases[$0].subtree }))"
+                }
                 detail += " history_cpu_p99_us=\(p99(changes.map { cpu[$0] }))"
-                detail += " history_layout_p99_us=\(p99(changes.map { phases[$0].layout }))"
+                detail += " history_layout_p99_us=\(p99(changes.map(layout)))"
+                detail += " history_cleanup_p99_us=\(p99(changes.map { phases[$0].cleanup }))"
+                let slow = changes.filter { elapsed[$0] >= stallThreshold }
+                detail += " history_stalls=\(slow.count) history_cpu_stalls=\(slow.count { cpu[$0] >= stallThreshold })"
+                let other = phases.indices.filter { phases[$0].shift == 0 }
+                if !other.isEmpty { detail += " other_p99_us=\(p99(other.map { elapsed[$0] }))" }
             }
         }
         if let worst = elapsed.indices.max(by: { elapsed[$0] < elapsed[$1] }) {
             detail += " slow_step=\(worst + warmup) slow_cpu_us=\(us(cpu[worst]))"
+            if trace && phases.count == elapsed.count {
+                let p = phases[worst]
+                detail += " slow_input_us=\(us(p.input)) slow_update_us=\(us(p.update))"
+                detail += " slow_subtree_us=\(us(p.subtree)) slow_fit_us=\(us(p.fit)) slow_cleanup_us=\(us(p.cleanup))"
+                if name == "mixed" { detail += " slow_history=\(p.shift != 0 ? 1 : 0)" }
+            }
             detail += " cpu_stalls=\(cpu.filter { $0 >= stallThreshold }.count)"
             // The two clocks bracket slightly different intervals. A large
             // gap can be blocking or descheduling. It doesn't identify a lock.
@@ -326,13 +497,40 @@ private struct InteractionSamples {
         }
         report(name, times: elapsed, verification: checksum, detail: detail)
         // Keep formatting and I/O outside the entire measured loop.
-        for (i, start, input, update) in stalls {
-            var line = "STALL: \(name) step=\(warmup + i) start_ns=\(start) wall_us=\(us(elapsed[i])) cpu_us=\(us(cpu[i]))"
-            if let input, let update {
-                line += " input_us=\(us(input - start)) update_us=\(us(update - input)) layout_us=\(us(start + elapsed[i] - update))"
-            }
+        guard trace else { return }
+        require(phases.count == elapsed.count, "incomplete phase trace")
+        func emit(_ label: String, _ i: Int) {
+            let p = phases[i]
+            var line = "\(label): \(name) step=\(warmup + i) start_ns=\(p.start) wall_us=\(us(elapsed[i])) cpu_us=\(us(cpu[i]))"
+            line += " input_us=\(us(p.input)) update_us=\(us(p.update)) layout_us=\(us(layout(i)))"
+            line += " subtree_us=\(us(p.subtree)) fit_us=\(us(p.fit)) cleanup_us=\(us(p.cleanup))"
+            if name == "mixed" { line += " history=\(p.shift != 0 ? 1 : 0)" }
             print(line)
         }
+        for i in elapsed.indices where elapsed[i] >= stallThreshold { emit("STALL", i) }
+        // Compare the actual intervals in concurrent processes, even if
+        // neither crossed 16.67 ms. A history tail excludes ordinary edits.
+        for i in tail { emit("TAIL", i) }
+        #if INTERACTION_COUNTERS
+        print("COUNTERS \(name) step start_ns wall_ns thread_ns subtree_ns fit_ns process_instructions process_cycles process_cpu_ticks history_shift")
+        for i in elapsed.indices {
+            let p = phases[i], w = work[i]
+            print("WORK \(i + warmup) \(p.start) \(elapsed[i]) \(cpu[i]) \(p.subtree) \(p.fit) \(w.instructions) \(w.cycles) \(w.cpu_ticks) \(p.shift)")
+        }
+        #if INTERACTION_PHASE_COUNTERS
+        print("LAYOUT_COUNTERS \(name) step subtree_instructions subtree_cycles subtree_cpu_ticks fit_instructions fit_cycles fit_cpu_ticks")
+        for i in elapsed.indices {
+            let (subtree, fit, _, _) = layoutWork[i]
+            print("LAYOUT_WORK \(i + warmup) \(subtree.instructions) \(subtree.cycles) \(subtree.cpu_ticks) \(fit.instructions) \(fit.cycles) \(fit.cpu_ticks)")
+        }
+        print("THREAD_COUNTERS \(name) step subtree_start_ns subtree_thread_ns fit_start_ns fit_thread_ns")
+        for i in elapsed.indices {
+            let p = phases[i], w = layoutWork[i]
+            let start = p.start + p.input + p.update
+            print("THREAD_WORK \(i + warmup) \(start) \(w.subtreeCPU) \(start + p.subtree) \(w.fitCPU)")
+        }
+        #endif
+        #endif
     }
 }
 
@@ -406,18 +604,17 @@ private func measureScroll(_ count: Int) {
     for i in 0..<(warmup + count) {
         let phase = (i + 1) % (steps * 2)
         let y = min(phase, steps * 2 - phase) * 24
-        let thread = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+        let thread = times.startCPU()
         let start = now()
-        let (size, scrolled, reflected) = times.performStep {
+        let (layout, scrolled, reflected) = times.performStep {
             scroll.contentView.scroll(to: CGPoint(x: 0, y: y))
             let scrolled = times.trace ? now() : nil
             scroll.reflectScrolledClipView(scroll.contentView)
             let reflected = times.trace ? now() : nil
-            host.layoutSubtreeIfNeeded()
-            let size = host.fittingSize
-            return (size, scrolled, reflected)
+            return (LayoutSample(host, trace: times.trace), scrolled, reflected)
         }
-        times.record(i, start, thread, inserted: scrolled, updated: reflected)
+        times.record(i, start, thread, inserted: scrolled, updated: reflected, layout: layout)
+        let size = layout.size
         require(size == CGSize(width: 310, height: 432) && scroll.contentView.bounds.minY == CGFloat(y)
                 && probe.offset == CGFloat(y) && probe.lastRow >= (y + 431) / 36,
                 "scroll step \(i) expected \(y), observed \(probe.offset), last row \(probe.lastRow)")
@@ -449,12 +646,24 @@ private func measureTyping(_ count: Int) {
     // Simulate the idle callback separately. The offscreen editor is
     // deliberately not made active or sent a synthetic edit.
     var preparation: UInt64?
-    let prepare = CommandLine.arguments.contains("--prepare-input")
+    let font = CommandLine.arguments.contains("--prepare-font")
+    let lines = font || CommandLine.arguments.contains("--prepare-lines")
+    let pending = lines || CommandLine.arguments.contains("--prepare-layout")
+    let prepare = pending || CommandLine.arguments.contains("--prepare-input")
     if prepare || CommandLine.arguments.contains("--prepare-coordinates") {
         let start = now()
         guard let context = view.inputContext else { require(false, "no input context"); return }
         context.invalidateCharacterCoordinates()
         if prepare { _ = NSSpellChecker.shared }
+        // The offscreen text view and SwiftUI host are deliberately separate.
+        // AppKit may have finished layout before the idle observer ran.
+        if pending && host.needsLayout { host.layoutSubtreeIfNeeded() }
+        if lines && !host.needsLayout {
+            let attrs: [NSAttributedString.Key: Any]? = font ? [.font: NSFont.systemFont(ofSize: 0)] : nil
+            let sample: NSString = font ? "ab" : "a b"
+            _ = sample.boundingRect(with: CGSize(width: 12, height: 64),
+                                    options: .usesLineFragmentOrigin, attributes: attrs)
+        }
         require(view.string.isEmpty && !view.hasMarkedText() &&
                 view.selectedRange() == NSRange(location: 0, length: 0), "preparation changed input")
         preparation = now() - start
@@ -462,29 +671,33 @@ private func measureTyping(_ count: Int) {
     var checksum: UInt64 = 0
     var previous = 0
     var firstLineHeight: CGFloat = 0
+    var firstWrap: Int?
     for i in 0..<(warmup + count) {
         let phase = (i + 1) % (chars.count * 2)
         let next = min(phase, chars.count * 2 - phase)
         let replacement = next > previous ? chars[previous] : ""
         let location = min(lengths[previous], lengths[next])
         let range = NSRange(location: location, length: lengths[previous] - location)
-        let thread = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+        let thread = times.startCPU()
         let start = now()
-        let (text, size, inserted, updated) = times.performStep {
+        let (text, layout, inserted, updated) = times.performStep {
             view.insertText(replacement, replacementRange: range)
             let inserted = i == 0 || times.trace ? now() : nil
             let text = view.string
             host.rootView = Draft(text: text)
             let updated = i == 0 || times.trace ? now() : nil
-            host.layoutSubtreeIfNeeded()
-            let size = host.fittingSize
-            return (text, size, inserted, updated)
+            return (text, LayoutSample(host, trace: times.trace), inserted, updated)
         }
-        times.record(i, start, thread, inserted: inserted, updated: updated)
+        times.record(i, start, thread, inserted: inserted, updated: updated, layout: layout)
+        let size = layout.size
         require(text.utf8.elementsEqual(states[next].utf8) &&
                 view.selectedRange() == NSRange(location: lengths[next], length: 0) &&
                 size.height > 0 && size.height.isFinite, "typing text, caret or layout at step \(i)")
         if i == 0 { firstLineHeight = size.height }
+        // Check the first growing prefix before its explicit line break.
+        // Use the recorded sample, keeping classification outside the timer.
+        if times.trace && firstWrap == nil && i < chars.count && size.height > firstLineHeight &&
+            !chars.prefix(next).contains("\n") { firstWrap = i }
         if next == chars.count {
             require(size.height > firstLineHeight, "typing never laid out the next line")
         } else if next == 1 {
@@ -493,7 +706,7 @@ private func measureTyping(_ count: Int) {
         checksum &+= UInt64(size.height * 64) &+ UInt64(lengths[next])
         previous = next
     }
-    times.finish("typing", checksum, preparation: preparation)
+    times.finish("typing", checksum, preparation: preparation, typingSequence: chars, firstWrap: firstWrap)
 }
 
 // Exercise NSTextInputClient composition, including replacement after a
@@ -517,9 +730,9 @@ private func measureMarked(_ count: Int) {
         let (value, marked) = steps[i % steps.count]
         let length = value.utf16.count
         let range = NSRange(location: at, length: previous)
-        let thread = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+        let thread = times.startCPU()
         let start = now()
-        let (text, size, inserted, updated) = times.performStep {
+        let (text, layout, inserted, updated) = times.performStep {
             if marked {
                 view.setMarkedText(value, selectedRange: NSRange(location: length, length: 0), replacementRange: range)
             } else {
@@ -529,11 +742,10 @@ private func measureMarked(_ count: Int) {
             let text = view.string
             host.rootView = Draft(text: text)
             let updated = times.trace ? now() : nil
-            host.layoutSubtreeIfNeeded()
-            let size = host.fittingSize
-            return (text, size, inserted, updated)
+            return (text, LayoutSample(host, trace: times.trace), inserted, updated)
         }
-        times.record(i, start, thread, inserted: inserted, updated: updated)
+        times.record(i, start, thread, inserted: inserted, updated: updated, layout: layout)
+        let size = layout.size
         require(text.utf8.elementsEqual((prefix + value).utf8) &&
                 view.hasMarkedText() == marked &&
                 (!marked || view.markedRange() == NSRange(location: at, length: length)) &&
@@ -587,6 +799,8 @@ private func measureMixed(_ count: Int) {
     host.layoutSubtreeIfNeeded()
     guard let scroll = findScroll(host) else { require(false, "no conversation scroll view"); return }
     let edits = ["你", "好", "🙂", "\n", "A", "B"]
+    let newline = edits.firstIndex(of: "\n")!
+    var previousFirst = 0
     var states = [""]
     for edit in edits { states.append(states.last! + edit) }
     var times = InteractionSamples(count: count)
@@ -604,11 +818,13 @@ private func measureMixed(_ count: Int) {
         // Slide the history window on every insertion of a newline.
         let span = rows.count - history
         let cycle = edits.count * 2
-        let page = ((i + cycle - 3) / cycle) % (span * 2)
+        let page = ((i + cycle - newline) / cycle) % (span * 2)
         let first = min(page, span * 2 - page)
-        let thread = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+        let shift = first - previousFirst
+        previousFirst = first
+        let thread = times.startCPU()
         let start = now()
-        let (text, size, inserted, updated) = times.performStep {
+        let (text, layout, inserted, updated) = times.performStep {
             view.insertText(replacement, replacementRange: range)
             let inserted = i == 0 || times.trace ? now() : nil
             let text = view.string
@@ -616,11 +832,11 @@ private func measureMixed(_ count: Int) {
             scroll.contentView.scroll(to: CGPoint(x: 0, y: y))
             scroll.reflectScrolledClipView(scroll.contentView)
             let updated = i == 0 || times.trace ? now() : nil
-            host.layoutSubtreeIfNeeded()
-            let size = host.fittingSize
-            return (text, size, inserted, updated)
+            return (text, LayoutSample(host, trace: times.trace), inserted, updated)
         }
-        times.record(i, start, thread, inserted: inserted, updated: updated, history: replacement == "\n")
+        times.record(i, start, thread, inserted: inserted, updated: updated, layout: layout, shift: shift)
+        let size = layout.size
+        require((shift != 0) == (replacement == "\n"), "history range at step \(i)")
         if i == 0 { oneLine = size.height }
         if checkWindow {
             // This borderless host has fixed width and height at each
@@ -644,15 +860,16 @@ private struct InteractionPerf {
     @MainActor static func main() {
         let args = CommandLine.arguments
         let options = args.dropFirst(3)
-        guard args.count >= 3, Set(options).count == options.count,
+        let preparation = ["--prepare-input", "--prepare-layout", "--prepare-lines", "--prepare-font", "--prepare-coordinates"]
+        guard args.count >= 3, Set(options).count == options.count, options.filter(preparation.contains).count <= 1,
               options.allSatisfy({ $0 == "--trace-stalls" || $0 == "--drain-pools" || $0 == "--app-role" ||
-                                    ($0 == "--prepare-input" && args[1] == "typing" && !options.contains("--prepare-coordinates")) ||
-                                    ($0 == "--prepare-coordinates" && args[1] == "typing") ||
+                                    ($0 == "--sync-samples" && ["mixed", "typing"].contains(args[1])) ||
+                                    (preparation.contains($0) && args[1] == "typing") ||
                                     ($0 == "--intrinsic" && args[1] == "mixed") ||
                                     ($0 == "--check-window" && ["mixed", "all"].contains(args[1]) &&
                                      !options.contains("--intrinsic")) }),
               let count = Int(args[2]), (1...100_000).contains(count) else {
-            print("Usage: InteractionPerf all|motion|mixed|scroll|typing|marked|list|editor|wrap|newline SAMPLE_COUNT (1...100000) [--trace-stalls] [--drain-pools] [--app-role] [--prepare-input | --prepare-coordinates (typing)] [--intrinsic (mixed only) | --check-window (mixed/all)]")
+            print("Usage: InteractionPerf all|motion|mixed|scroll|typing|marked|list|editor|wrap|newline SAMPLE_COUNT (1...100000) [--trace-stalls] [--drain-pools] [--app-role] [--prepare-input | --prepare-layout | --prepare-lines | --prepare-font | --prepare-coordinates (typing)] [--intrinsic (mixed only) | --check-window (mixed/all)] [--sync-samples (engine comparison only)]")
             exit(64)
         }
         switch args[1] {

@@ -1440,7 +1440,7 @@ static unsigned witness_metadata_reg(unsigned slot)
 /* Whether calls of PC are intercepted as SLOT. */
 static bool witness_has(uint64_t pc, unsigned slot)
 {
-    const uint64_t *e = hao_gmap_get1(&witness_pcs,pc);
+    const uint64_t *e = hao_gmap_get_keys(&witness_pcs,&pc,1);
     return e && (__atomic_load_n(&e[1],__ATOMIC_RELAXED) >> slot & 1);
 }
 /* Under witness_setup_lock in a hao critical section: intercept calls of
@@ -1606,12 +1606,10 @@ static const char *state_refusal(int state)
     return state == WITNESS_UNCERTIFIABLE ? "type graph past the walk's bounds" :
            state == WITNESS_INVALID ? "type graph has invalid metadata" : NULL;
 }
-static int witness_state(const void *type)
+/* Keep graph construction off a hit's stack. Zero asks the caller to
+ * retry with a new epoch, never to reuse the superseded answer. */
+static __attribute__((noinline)) int build_witness_state(const void *type, const uint64_t key[2])
 {
-retry:;
-    uint64_t key[2] = {(uint64_t)(uintptr_t)type, walk_facts_epoch()};
-    const uint64_t *e = hao_gmap_get(&witness_types,key);
-    if (e) return (int)e[2];
     builder b;
     graph_run g = {0};
     bool ok = builder_init(&b,true);
@@ -1625,23 +1623,51 @@ retry:;
     hao_crit_enter(); pthread_mutex_lock(&lock);
     bool fresh;
     if (key[1] != walk_facts_epoch()) {
-        pthread_mutex_unlock(&lock); hao_crit_leave(); goto retry;
+        pthread_mutex_unlock(&lock); hao_crit_leave(); return 0;
     }
     uint64_t *slot = hao_gmap_claim(&witness_types,key,&fresh);
     if (slot && fresh) { slot[2] = (uint64_t)state; hao_gmap_publish(&witness_types,slot,key); }
     pthread_mutex_unlock(&lock); hao_crit_leave();
     return state;
 }
+static inline const uint64_t *cached_witness_state(const uint64_t key[2])
+{
+    static sv_type_cache recent;
+    return sv_cached_type(&recent,&witness_types,key,2);
+}
+
+/* Read-only proof before the native guard. A miss, a changed metadata
+ * epoch or any need to inspect the value goes through the full borrower. */
+bool hao_swift_borrow_settled(uint64_t metadata)
+{
+    uint64_t key[2] = {metadata, walk_facts_epoch()};
+    const uint64_t *e = cached_witness_state(key);
+    return e && e[2] == WITNESS_SETTLED;
+}
+
+static inline int witness_state(const void *type)
+{
+    for (;;) {
+        uint64_t key[2] = {(uint64_t)(uintptr_t)type, walk_facts_epoch()};
+        const uint64_t *e = cached_witness_state(key);
+        if (e) return (int)e[2];
+        int state = build_witness_state(type,key);
+        if (state) return state;
+    }
+}
 /* Whether a value of TYPE is walked at a guest call of a native witness (LR
  * and PC name it). A type past the walk's bounds is refused here. */
-static bool witness_affected(const void *type, uint64_t lr, uint64_t pc)
+static bool witness_needs_walk(int state, const void *type, uint64_t lr, uint64_t pc)
 {
-    int state = witness_state(type);
     if (state_refusal(state)) {
         decline(type,state_refusal(state),NULL,NULL,type,lr,pc);
         return false;   /* HAO_SWIFT_VALUE_PASSTHROUGH: unexamined */
     }
     return state != WITNESS_SETTLED;
+}
+static bool witness_affected(const void *type, uint64_t lr, uint64_t pc)
+{
+    return witness_needs_walk(witness_state(type),type,lr,pc);
 }
 
 /* The byte ranges in a value of TYPE of the fields whose struct or enum a
@@ -2718,10 +2744,28 @@ static __attribute__((noinline)) bool call_native_witness(hao_thread *t, uint64_
     return true;
 }
 
-bool hao_swift_witness_native(hao_thread *t, uint64_t pc)
+/* The live VWT slot has already matched PC. For a settled type, use
+ * precisely the same native witness ABI as for a tag-only value below,
+ * instead of probing the metadata again as an untyped native call. Never
+ * infer a signature from a past call or a matching address alone. */
+static bool settled_entry(const hao_thread *t, const hao_plan *p, uint64_t pc,
+                          unsigned slot, const void *const *metadata)
+{
+    if (!p || p->native != pc || p->cls != HAO_BR_UNKNOWN || p->src != HAO_BRS_NONE ||
+        p->swiftfn || p->kind || p->swift_enum || p->swiftcall || p->thunk_guest ||
+        t->swift_values || !hao_probe_safe(t) || t->in_fault_handler || hao_bridge_counting || hao_opt.bridge_check ||
+        hao_opt.metadata_count || hao_verbose > 2 || hao_swift_objects_observed() ||
+        __atomic_load_n(&hao_tsan_sync_end, __ATOMIC_RELAXED)) return false;
+    unsigned bare = HAO_PLAN_DLADDR | HAO_PLAN_PROBE;
+    if (p->flags == (bare | HAO_PLAN_MASKED)) return !p->argmask;
+    return p->flags == bare && p->witness_descriptor && p->witness_slot == slot &&
+           (uintptr_t)metadata[0] == 0x200u + p->witness_kind && (uintptr_t)metadata[1] == p->witness_descriptor;
+}
+
+bool hao_swift_witness_native(hao_thread *t, uint64_t pc, const hao_plan *plan)
 {
     hao_cpu *c = &t->cpu;
-    const uint64_t *e = hao_gmap_get1(&witness_pcs,pc);
+    const uint64_t *e = hao_gmap_get_keys(&witness_pcs,&pc,1);
     if (!e) return false;
     for (uint64_t slots = __atomic_load_n(&e[1],__ATOMIC_ACQUIRE); slots; slots &= slots - 1) {
         unsigned slot = (unsigned)__builtin_ctzll(slots);
@@ -2744,7 +2788,11 @@ bool hao_swift_witness_native(hao_thread *t, uint64_t pc)
             walked = opt ? opt(0,type).metadata : NULL;
             if (!walked) { decline(type,"Optional metadata unavailable",NULL,NULL,type,c->x[30],pc); return false; }
         }
-        if (!witness_affected(walked,c->x[30],pc)) return false;
+        int state = witness_state(walked);
+        bool single = slot == 1 || slot == 2 || slot == 4;
+        if (state == WITNESS_SETTLED) {
+            if (!single || !settled_entry(t,plan,pc,slot,tm)) return false;
+        } else if (!witness_needs_walk(state,walked,c->x[30],pc)) return false;
         if (slot == 0 && (vwt(type)->flags & 0x00020000)) {
             /* An out-of-line buffer holds a box pointer: copying the buffer
              * retains the box, which only the native runtime and the
@@ -2757,11 +2805,15 @@ bool hao_swift_witness_native(hao_thread *t, uint64_t pc)
          * input. After validating the table and the type above, check
          * the current tags before entering the large conversion frame. No
          * assignment (two live inputs), projection or tag construction. */
-        if ((slot == 1 || slot == 2 || slot == 4) && !hao_opt.bridge_check &&
-            witness_tags(type,(const void *)(uintptr_t)c->x[slot != 1])) {
+        if (single && !hao_opt.bridge_check &&
+            (state == WITNESS_SETTLED || witness_tags(type,(const void *)(uintptr_t)c->x[slot == 1 ? 0 : 1]))) {
             typedef void SWIFT destroy_fn(void *, const void *);
             typedef void *SWIFT init_fn(void *, void *, const void *);
             void *dest = (void *)(uintptr_t)c->x[0];
+            if (__builtin_expect(hao_opt.stats, 0)) {
+                if (state == WITNESS_SETTLED) ++t->swift_settled_calls;
+                else ++t->swift_tag_calls;
+            }
             if (slot == 1) ((destroy_fn *)(uintptr_t)pc)(dest,type);
             else c->x[0] = (uintptr_t)((init_fn *)(uintptr_t)pc)(dest,(void *)(uintptr_t)c->x[1],type);
             ++t->native_calls;

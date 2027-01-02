@@ -298,7 +298,12 @@ static inline unsigned object_address_mask(const uint64_t *args, __m128i lo, __m
     return (unsigned)_mm_movemask_pd(_mm_castsi128_pd(_mm_cmpeq_epi64(rejected, _mm_setzero_si128())));
 }
 
-/* Only for hao_plan.raw. Memory/string operations and the Swift runtime
+bool hao_swift_objects_observed(void)
+{
+    return __atomic_load_n(&object_count, __ATOMIC_RELAXED) != 0;
+}
+
+/* Only for raw C calls. Memory/string operations and the Swift runtime
  * entries in runtime_fixed take addresses or objects in x0/x1 at most.
  * Remaining operands are counts, byte values, flags or a diagnostic PC.
  * None takes swiftself. Keep both object checks inside the exception guard:

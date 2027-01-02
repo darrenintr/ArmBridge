@@ -65,7 +65,7 @@ RT += src/async_contract.c src/valist_builder.c
 RT += src/metacount.c src/leaf.c src/swmd_runtime.c src/swmd_admit.c src/swmd_ready.c src/swmd_class.c src/swmd_region.c src/swmd_pack.c
 RT += src/aot_mapped_vm.c src/ioreg.c src/ids.c src/aot_use.c src/hostcpu.c src/defs.c src/machthread.c src/apilayout.c
 RT += src/swiftvalue/Recipe.c src/swiftvalue/Enum.c src/swiftvalue/Common.c src/swiftvalue/Aggregate.c
-RT += src/swiftvalue/NativeLeaf.c src/swiftvalue/Tables.c src/swiftvalue/Facts.c
+RT += src/swiftvalue/NativeLeaf.c src/swiftvalue/Tables.c src/swiftvalue/Facts.c src/swiftvalue/Arc.c
 RT_O := $(patsubst src/%.c,$(B)/%.o,$(RT)) $(B)/bridge_x86_64.o $(B)/dock_icon.o
 
 # libhao.dylib holds the runtime; hao (CLI, kext launcher) and hao-stub (the
@@ -97,7 +97,7 @@ ifeq ($(MACOS_MIN),26.0)
 SPACE_SRC := src/window_space.m
 SPACE_LD := -Wl,-U,_SLSManagedDisplayGetCurrentSpace -Wl,-U,_SLSGetSpaceNeedsSafeAperture
 endif
-$(B)/libhao_identity.dylib: src/process_identity.c src/oslog.c src/native_bundle_identity.c $(SPACE_SRC) include/hao/native_bundle.h include/hao/identity.h $(MIN_STAMP)
+$(B)/libhao_identity.dylib: src/process_identity.c src/oslog.c src/native_bundle_identity.c $(SPACE_SRC) src/ui_symbols.h include/hao/native_bundle.h include/hao/identity.h $(MIN_STAMP)
 	$(CC) $(FRONT_CFLAGS) -Iinclude -dynamiclib -install_name @rpath/libhao_identity.dylib -o $@ src/process_identity.c src/oslog.c src/native_bundle_identity.c $(SPACE_SRC) -lobjc -Wl,-U,_hao_cli_routed_start_version $(SPACE_LD)
 	codesign -s - -f $@
 
@@ -114,7 +114,7 @@ NO_TLV = @if otool -l $@ | grep -q __thread_vars; then \
 	echo "$@: has thread-local variables (__thread_vars); use a pthread key (src/macho.c, last_code_img)" >&2; \
 	rm -f $@; exit 1; fi
 
-$(B)/dock_icon.o: src/dock_icon.m src/app_role.h $(MIN_STAMP)
+$(B)/dock_icon.o: src/dock_icon.m src/app_role.h src/ui_symbols.h $(MIN_STAMP)
 	$(CC) $(ARCH) $(REPRO) -O2 $(WARN) -fno-objc-arc -c $< -o $@
 
 $(B)/runtime.o: src/native_gpu.h

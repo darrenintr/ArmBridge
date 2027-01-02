@@ -151,7 +151,12 @@ static const hao_plan *tab_put(uint64_t a, const hao_plan *p)
         const hao_plan *old = s->plan, *keep = better(p, old) ? p : old;
         if (!keep->swiftfn && (p->swiftfn || old->swiftfn)) {   /* a Swift name of the address, from either */
             hao_plan *c = arena_alloc(sizeof *c);
-            if (c) { *c = *keep; c->swiftfn = 1; keep = c; }
+            if (c) {
+                *c = *keep;
+                c->swiftfn = 1;
+                c->raw = 0;   /* a newly discovered Swift alias invalidates the C guard */
+                keep = c;
+            }
         }
         if (keep == old) return old;
         p = keep;
@@ -1189,34 +1194,99 @@ static bool clock_leaf(uint64_t address, const char *symbol)
 }
 
 /* Fixed synchronous Swift entries with no guest stack arguments. The
- * regular Swift bridge still supplies indirect results, FP registers and
- * swiftself. Keep x0 for indirect Text/root values and NSString. */
-static int swift_register_mask(uint64_t address, const char *symbol, bool *word)
+ * regular Swift bridge supplies swiftself where needed. The compact
+ * guard also supports indirect results, a scalar FP argument and up
+ * to four FP results, but no swiftself, error or async register. */
+static int swiftui_register_mask(uint64_t address, const char *symbol, uint8_t *direct)
 {
-    /* The lowered calls on both targets have only integer/pointer
-     * arguments and one integer/pointer result. In particular Alignment
-     * itself returns two words, and Font.Weight uses FP registers. */
+    /* These fixed SwiftUI signatures fit the view guard. Alignment
+     * returns two words, Text.font four, Font.system takes d0 and three
+     * words, Weight returns d0, EdgeInsets returns four doubles, and
+     * _FrameLayout and NSHostingSizingOptions use an indirect result in
+     * x8. Static Font and Color getters return one word. Text.init takes an
+     * indirect value, metadata and a witness table. Its value needs
+     * the usual x0 callback and block preparation. */
+    bool text = !strcmp(symbol, "_$s7SwiftUI4TextVyACxcSyRzlufC");
+    bool view = text || !strcmp(symbol, "_$s7SwiftUI9AlignmentV6centerACvgZ") ||
+                !strcmp(symbol, "_$s7SwiftUI9AlignmentV7leadingACvgZ") ||
+                !strcmp(symbol, "_$s7SwiftUI9AlignmentV8trailingACvgZ") ||
+                !strcmp(symbol, "_$s7SwiftUI9AlignmentV3topACvgZ") ||
+                !strcmp(symbol, "_$s7SwiftUI9AlignmentV6bottomACvgZ") ||
+                !strcmp(symbol, "_$s7SwiftUI9AlignmentV10topLeadingACvgZ") ||
+                !strcmp(symbol, "_$s7SwiftUI9AlignmentV11topTrailingACvgZ") ||
+                !strcmp(symbol, "_$s7SwiftUI9AlignmentV13bottomLeadingACvgZ") ||
+                !strcmp(symbol, "_$s7SwiftUI9AlignmentV14bottomTrailingACvgZ") ||
+                !strcmp(symbol, "_$s7SwiftUI4FontV6system4size6weight6designAC12CoreGraphics7CGFloatV_AC6WeightVSgAC6DesignOSgtFZ") ||
+                !strcmp(symbol, "_$s7SwiftUI12_FrameLayoutV5width6height9alignmentAC12CoreGraphics7CGFloatVSg_AjA9AlignmentVtcfC") ||
+                !strcmp(symbol, "_$s7SwiftUI10EdgeInsetsV4_allAC12CoreGraphics7CGFloatV_tcfC") ||
+                !strcmp(symbol, "_$s7SwiftUI4TextV4fontyAcA4FontVSgF") ||
+                !strcmp(symbol, "_$s7SwiftUI22NSHostingSizingOptionsV7minSizeACvgZ") ||
+                !strcmp(symbol, "_$s7SwiftUI22NSHostingSizingOptionsV7maxSizeACvgZ") ||
+                !strcmp(symbol, "_$s7SwiftUI22NSHostingSizingOptionsV20intrinsicContentSizeACvgZ") ||
+                !strcmp(symbol, "_$s7SwiftUI22NSHostingSizingOptionsV14standardBoundsACvgZ") ||
+                !strcmp(symbol, "_$s7SwiftUI4FontV6WeightV10ultraLightAEvgZ") ||
+                !strcmp(symbol, "_$s7SwiftUI4FontV6WeightV4thinAEvgZ") ||
+                !strcmp(symbol, "_$s7SwiftUI4FontV6WeightV5lightAEvgZ") ||
+                !strcmp(symbol, "_$s7SwiftUI4FontV6WeightV7regularAEvgZ") ||
+                !strcmp(symbol, "_$s7SwiftUI4FontV6WeightV6mediumAEvgZ") ||
+                !strcmp(symbol, "_$s7SwiftUI4FontV6WeightV8semiboldAEvgZ") ||
+                !strcmp(symbol, "_$s7SwiftUI4FontV6WeightV4boldAEvgZ") ||
+                !strcmp(symbol, "_$s7SwiftUI4FontV6WeightV5heavyAEvgZ") ||
+                !strcmp(symbol, "_$s7SwiftUI4FontV6WeightV5blackAEvgZ");
     bool getter = !strcmp(symbol, "_$s7SwiftUI19HorizontalAlignmentV6centerACvgZ") ||
                   !strcmp(symbol, "_$s7SwiftUI17VerticalAlignmentV6centerACvgZ") ||
                   !strcmp(symbol, "_$s7SwiftUI17VerticalAlignmentV6bottomACvgZ") ||
+                  !strcmp(symbol, "_$s7SwiftUI17VerticalAlignmentV17firstTextBaselineACvgZ") ||
+                  !strcmp(symbol, "_$s7SwiftUI17VerticalAlignmentV16lastTextBaselineACvgZ") ||
                   !strcmp(symbol, "_$s7SwiftUI19HorizontalAlignmentV7leadingACvgZ") ||
-                  !strcmp(symbol, "_$s7SwiftUI5ColorV4blueACvgZ");
-    if (getter || !strcmp(symbol, "_$s7SwiftUI14ScrollGeometryV13contentOffsetSo7CGPointVvg") ||
+                  !strcmp(symbol, "_$s7SwiftUI19HorizontalAlignmentV8trailingACvgZ") ||
+                  !strcmp(symbol, "_$s7SwiftUI4EdgeO3SetV10horizontalAEvgZ") ||
+                  !strcmp(symbol, "_$s7SwiftUI4EdgeO3SetV8verticalAEvgZ") ||
+                  !strcmp(symbol, "_$s7SwiftUI4EdgeO3SetV7leadingAEvgZ") ||
+                  !strcmp(symbol, "_$s7SwiftUI4EdgeO3SetV8trailingAEvgZ") ||
+                  !strcmp(symbol, "_$s7SwiftUI4EdgeO3SetV3topAEvgZ") ||
+                  !strcmp(symbol, "_$s7SwiftUI4EdgeO3SetV6bottomAEvgZ") ||
+                  !strcmp(symbol, "_$s7SwiftUI4EdgeO3SetV3allAEvgZ") ||
+                  !strcmp(symbol, "_$s7SwiftUI4AxisO3SetV10horizontalAEvgZ") ||
+                  !strcmp(symbol, "_$s7SwiftUI4AxisO3SetV8verticalAEvgZ") ||
+                  !strcmp(symbol, "_$s7SwiftUI5ColorV7primaryACvgZ") ||
+                  !strcmp(symbol, "_$s7SwiftUI5ColorV9secondaryACvgZ") ||
+                  !strcmp(symbol, "_$s7SwiftUI5ColorV3redACvgZ") ||
+                  !strcmp(symbol, "_$s7SwiftUI5ColorV5greenACvgZ") ||
+                  !strcmp(symbol, "_$s7SwiftUI5ColorV5clearACvgZ") ||
+                  !strcmp(symbol, "_$s7SwiftUI5ColorV5blackACvgZ") ||
+                  !strcmp(symbol, "_$s7SwiftUI5ColorV5whiteACvgZ") ||
+                  !strcmp(symbol, "_$s7SwiftUI5ColorV4blueACvgZ") ||
+                  !strcmp(symbol, "_$s7SwiftUI5ColorV6orangeACvgZ") ||
+                  !strcmp(symbol, "_$s7SwiftUI5ColorV4pinkACvgZ") ||
+                  !strcmp(symbol, "_$s7SwiftUI5ColorV6purpleACvgZ") ||
+                  !strcmp(symbol, "_$s7SwiftUI5ColorV4grayACvgZ") ||
+                  !strcmp(symbol, "_$s7SwiftUI5ColorV6yellowACvgZ") ||
+                  !strcmp(symbol, "_$s7SwiftUI5ColorV6indigoACvgZ") ||
+                  !strcmp(symbol, "_$s7SwiftUI5ColorV4mintACvgZ") ||
+                  !strcmp(symbol, "_$s7SwiftUI5ColorV4tealACvgZ") ||
+                  !strcmp(symbol, "_$s7SwiftUI5ColorV4cyanACvgZ") ||
+                  !strcmp(symbol, "_$s7SwiftUI5ColorV5brownACvgZ") ||
+                  !strcmp(symbol, "_$s7SwiftUI5ColorV06accentC0ACvgZ") ||
+                  !strcmp(symbol, "_$s7SwiftUI4FontV4bodyACvgZ") ||
+                  !strcmp(symbol, "_$s7SwiftUI4FontV7calloutACvgZ") ||
+                  !strcmp(symbol, "_$s7SwiftUI4FontV7captionACvgZ") ||
+                  !strcmp(symbol, "_$s7SwiftUI4FontV8caption2ACvgZ") ||
+                  !strcmp(symbol, "_$s7SwiftUI4FontV8footnoteACvgZ") ||
+                  !strcmp(symbol, "_$s7SwiftUI4FontV8headlineACvgZ") ||
+                  !strcmp(symbol, "_$s7SwiftUI4FontV11subheadlineACvgZ") ||
+                  !strcmp(symbol, "_$s7SwiftUI4FontV5titleACvgZ") ||
+                  !strcmp(symbol, "_$s7SwiftUI4FontV6title2ACvgZ") ||
+                  !strcmp(symbol, "_$s7SwiftUI4FontV6title3ACvgZ") ||
+                  !strcmp(symbol, "_$s7SwiftUI4FontV10largeTitleACvgZ");
+    if (view || getter || !strcmp(symbol, "_$s7SwiftUI14ScrollGeometryV13contentOffsetSo7CGPointVvg") ||
         !strcmp(symbol, "_$s7SwiftUI17EnvironmentValuesV9lineLimitSiSgvg") ||
-        !strcmp(symbol, "_$s7SwiftUI17EnvironmentValuesV9lineLimitSiSgvs") ||
-        !strcmp(symbol, "_$s7SwiftUI4FontV6system4size6weight6designAC12CoreGraphics7CGFloatV_AC6WeightVSgAC6DesignOSgtFZ") ||
-        !strcmp(symbol, "_$s7SwiftUI12_FrameLayoutV5width6height9alignmentAC12CoreGraphics7CGFloatVSg_AjA9AlignmentVtcfC") ||
-        !strcmp(symbol, "_$s7SwiftUI10EdgeInsetsV4_allAC12CoreGraphics7CGFloatV_tcfC") ||
-        !strcmp(symbol, "_$s7SwiftUI4TextV4fontyAcA4FontVSgF") ||
-        !strcmp(symbol, "_$s7SwiftUI4TextVyACxcSyRzlufC") ||
-        !strcmp(symbol, "_$s7SwiftUI9AlignmentV7leadingACvgZ") ||
-        !strcmp(symbol, "_$s7SwiftUI9AlignmentV6centerACvgZ") ||
-        !strcmp(symbol, "_$s7SwiftUI4FontV6WeightV8semiboldAEvgZ") ||
-        !strcmp(symbol, "_$s7SwiftUI4EdgeO3SetV10horizontalAEvgZ")) {
+        !strcmp(symbol, "_$s7SwiftUI17EnvironmentValuesV9lineLimitSiSgvs")) {
         if (!resolved_system_entry(address, symbol, "/System/Library/Frameworks/SwiftUICore.framework/Versions/A/SwiftUICore") &&
             !resolved_system_entry(address, symbol, "/System/Library/Frameworks/SwiftUI.framework/Versions/A/SwiftUI")) return -1;
-        *word = getter;
-        return !strcmp(symbol, "_$s7SwiftUI4TextVyACxcSyRzlufC") ? 1 : 0;
+        if (text) *direct = HAO_RAW_SWIFT_TEXT;
+        else if (view || getter) *direct = view ? HAO_RAW_SWIFT_VIEW : HAO_RAW_SWIFT_WORD;
+        return text ? 1 : 0;
     }
     if (!strcmp(symbol, "_$s7SwiftUI13NSHostingViewC04rootD0xvsTj") ||
         !strcmp(symbol, "_$s7SwiftUI13NSHostingViewC04rootD0ACyxGx_tcfc"))
@@ -1232,11 +1302,24 @@ static int swift_register_mask(uint64_t address, const char *symbol, bool *word)
             !resolved_system_entry(address, symbol, "/System/Library/Frameworks/SwiftUI.framework/Versions/A/SwiftUI")) return -1;
         return list_count ? 1 : 3;
     }
+    return -1;
+}
+
+static int swift_register_mask(uint64_t address, const char *symbol, uint8_t *direct)
+{
+    if (!strncmp(symbol, "_$s7SwiftUI", sizeof "_$s7SwiftUI" - 1))
+        return swiftui_register_mask(address, symbol, direct);
+    /* Double.description and String's Character subscript return two
+     * words. Their inputs are d0 and x0-x2 respectively. Iterator.next
+     * and mutating methods still require the full swiftself mapping. */
+    if (!strcmp(symbol, "_$sSd11descriptionSSvg") || !strcmp(symbol, "_$sSSySJSS5IndexVcig")) {
+        *direct = HAO_RAW_SWIFT_VIEW;
+        return exact_library_entry(address, symbol, "/usr/lib/swift/libswiftCore.dylib") ? 0 : -1;
+    }
     if (!strcmp(symbol, "_$ss11_StringGutsV4growyySiF") ||
         !strcmp(symbol, "_$ss11_StringGutsV16_foreignCopyUTF84intoSiSgSrys5UInt8VG_tF") ||
         !strcmp(symbol, "_$ss27_stringCompareWithSmolCheck__9expectingSbs11_StringGutsV_ADs01_G16ComparisonResultOtF") ||
         !strcmp(symbol, "_$sSs8UTF8ViewV8distance4from2toSiSS5IndexV_AGtF") ||
-        !strcmp(symbol, "_$sSd11descriptionSSvg") ||
         !strcmp(symbol, "_$ss23CustomStringConvertibleP11descriptionSSvgTj"))
         return exact_library_entry(address, symbol, "/usr/lib/swift/libswiftCore.dylib") ? 0 : -1;
     if (strncmp(symbol, "_$sSS", 5)) return -1;
@@ -1253,16 +1336,16 @@ static int swift_register_mask(uint64_t address, const char *symbol, bool *word)
         !strcmp(symbol, "_$sSS5index5afterSS5IndexVAD_tF") ||
         !strcmp(symbol, "_$sSS5index_8offsetBySS5IndexVAD_SitF") ||
         !strcmp(symbol, "_$sSS5countSivg")) {
-        *word = true;
+        *direct = HAO_RAW_SWIFT_WORD;
         library = "/usr/lib/swift/libswiftCore.dylib";
     } else if (!strcmp(symbol, "_$sSS8IteratorV4nextSJSgyF") ||
-               !strcmp(symbol, "_$sSSySJSS5IndexVcig") ||
                !strcmp(symbol, "_$sSS6appendyySSF"))
         library = "/usr/lib/swift/libswiftCore.dylib";
     else if (!strcmp(symbol, "_$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF")) {
-        *word = true;
+        *direct = HAO_RAW_SWIFT_WORD;
         library = "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation";
     } else if (!strcmp(symbol, "_$sSS10FoundationE36_unconditionallyBridgeFromObjectiveCySSSo8NSStringCSgFZ")) {
+        *direct = HAO_RAW_SWIFT_VIEW;  /* optional NSString in x0, String in x0-x1 */
         library = "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation";
         mask = 1;
     } else return -1;
@@ -1297,6 +1380,10 @@ static int runtime_callback_mask(uint64_t address, const char *symbol)
             library = "/usr/lib/swift/libswiftObservation.dylib";
             mask = 3;   /* subject, key path; no closure argument */
         } else return -1;
+    } else if (!strcmp(symbol, "__objc_autoreleasePoolPush") || !strcmp(symbol, "__objc_autoreleasePoolPop")) {
+        /* Swift also imports libobjc's underscored entry points. */
+        library = "/usr/lib/libobjc.A.dylib";
+        mask = 0;
     } else if (!strncmp(symbol, "_objc_", 6)) {
         library = "/usr/lib/libobjc.A.dylib";
         if (!strcmp(symbol, "_objc_autoreleasePoolPush") || !strcmp(symbol, "_objc_autoreleasePoolPop")) mask = 0;
@@ -1366,6 +1453,17 @@ static void make_plan(hao_plan *p, uint64_t native, const char *gname, const hao
         p->flags |= HAO_PLAN_MASKED;
         p->argmask = 0;
         p->raw = hao_swift_runtime_raw(gname);
+        /* These non-generic accessors take one request and return
+         * {metadata, state}. The view guard maps both result words. */
+        if (!r && (!strcmp(gname, "_$s7SwiftUI4FontV6DesignOMa") ||
+                   !strcmp(gname, "_$s7SwiftUI22NSHostingSizingOptionsVMa") ||
+                   !strcmp(gname, "_$s7SwiftUI21PinnedScrollableViewsVMa") ||
+                   !strcmp(gname, "_$s7SwiftUI14ScrollGeometryVMa")) &&
+            (resolved_system_entry(native, gname, "/System/Library/Frameworks/SwiftUICore.framework/Versions/A/SwiftUICore") ||
+             resolved_system_entry(native, gname, "/System/Library/Frameworks/SwiftUI.framework/Versions/A/SwiftUI"))) {
+            p->register_args = HAO_REG_SWIFT;
+            p->raw = HAO_RAW_SWIFT_VIEW;
+        }
         if (p->raw && (!strcmp(gname, "_swift_retain") || !strcmp(gname, "_swift_release") ||
                        !strcmp(gname, "_swift_bridgeObjectRetain") || !strcmp(gname, "_swift_bridgeObjectRelease")) &&
             exact_library_entry(native, gname, "/usr/lib/swift/libswiftCore.dylib"))
@@ -1420,6 +1518,18 @@ static void make_plan(hao_plan *p, uint64_t native, const char *gname, const hao
         p->src = (uint8_t)tsrc;
         p->kind = tkind;
         p->enc = tenc;
+        /* The narrow-result table takes precedence over runtime_fixed.
+         * Only these two native-heap queries have no other operands.
+         * Keep kind B for diagnostics and the non-fused path. */
+        if (!r && tsrc == HAO_BRS_NARROWRET && tkind == 'B' && !tenc &&
+            (!strcmp(gname, "_swift_isUniquelyReferenced_native") ||
+             !strcmp(gname, "_swift_isUniquelyReferenced_nonNull_native")) &&
+            exact_library_entry(native, gname, "/usr/lib/swift/libswiftCore.dylib")) {
+            p->cls = HAO_BR_EXACT;
+            p->flags |= HAO_PLAN_MASKED;
+            p->argmask = 0;
+            p->raw = HAO_RAW_UNIQUE;
+        }
     } else {
         p->cls = HAO_BR_UNKNOWN;
         if (r && r->why) p->why = v->str + r->why;
@@ -1442,6 +1552,7 @@ static void make_plan(hao_plan *p, uint64_t native, const char *gname, const hao
              * Keep two-word metadata responses on the full ABI. */
             if (!p->swiftcall && !p->swift_enum && p->flags == HAO_PLAN_MASKED &&
                 (!strncmp(gname, "_objc_", 6) || !strncmp(gname, "_os_unfair_lock_", 16) ||
+                 !strcmp(gname, "__objc_autoreleasePoolPush") || !strcmp(gname, "__objc_autoreleasePoolPop") ||
                  !strcmp(gname, "_swift_unknownObjectRetain") || !strcmp(gname, "_swift_unknownObjectRelease") ||
                  !strcmp(gname, "_swift_getObjectType") || !strcmp(gname, "_swift_dynamicCastObjCClass") ||
                  !strcmp(gname, "_swift_getObjCClassMetadata") || !strcmp(gname, "_swift_getWitnessTable") ||
@@ -1456,15 +1567,21 @@ static void make_plan(hao_plan *p, uint64_t native, const char *gname, const hao
     }
     if (!r && p->cls == HAO_BR_UNKNOWN && p->kind == HAO_KIND_SITEPACK &&
         !(p->flags & (HAO_PLAN_SWIFTASYNC | HAO_PLAN_ASYNCARG))) {
-        bool word = false;
-        int mask = swift_register_mask(native, gname, &word);
+        uint8_t direct = 0;
+        int mask = swift_register_mask(native, gname, &direct);
         if (mask >= 0) {
             p->kind = 0;
-            p->register_args = 1;
-            if (word && !mask && !p->swiftcall && !p->swift_enum && !p->flags && p->swiftfn && !p->redirect) {
+            p->register_args = !strcmp(gname, "_$s7SwiftUI13NSHostingViewC04rootD0xvsTj")
+                               ? HAO_REG_HOST_UPDATE : HAO_REG_SWIFT;
+            if (direct == HAO_RAW_SWIFT_TEXT) {
+                /* Keep the generic plan. Only an individual String borrow
+                 * can qualify, after the per-call checks in runtime.c. */
+                if (mask == 1 && p->flags == HAO_PLAN_GENRESULT) p->raw = direct;
+            } else if (direct && (!mask || (direct == HAO_RAW_SWIFT_VIEW && mask == 1)) &&
+                       !p->swiftcall && !p->swift_enum && !p->flags && p->swiftfn && !p->redirect) {
                 p->cls = HAO_BR_EXACT;
                 p->src = HAO_BRS_SIGDB;
-                p->raw = HAO_RAW_SWIFT_WORD;
+                p->raw = direct;
             }
         } else mask = hao_swift_static_getter(gname) ? 0 : runtime_callback_mask(native, gname);
         if (mask >= 0) {
@@ -1791,6 +1908,30 @@ static bool cx_is(const cx_comp *c, const char *id)
     return c->kind == 'n' && c->len == strlen(id) && !memcmp(c->id, id, c->len);
 }
 
+/* Derive the register guard from the final, immutable call shape. Do this
+ * again on publication of a replacement (including a copied plan): a new
+ * async annotation, conversion, redirect or callback mask can disqualify
+ * an earlier binding. Never cache the result of a per-value borrow check. */
+static uint8_t register_guard(const hao_plan *p)
+{
+    if (!p->raw || p->redirect) return 0;
+    if (p->raw < HAO_RAW_SWIFT_WORD)
+        return p->cls == HAO_BR_EXACT && !p->swiftfn ? p->raw : 0;
+    if (p->raw == HAO_RAW_UNIQUE)
+        return p->cls == HAO_BR_EXACT && p->src == HAO_BRS_NARROWRET && p->kind == 'B' &&
+               !p->swiftfn && !p->swiftcall && !p->swift_enum && !p->argmask &&
+               p->flags == HAO_PLAN_MASKED ? p->raw : 0;
+    if (p->register_args != HAO_REG_SWIFT || !p->swiftfn || p->kind || p->swiftcall || p->swift_enum)
+        return 0;
+    if (p->raw == HAO_RAW_SWIFT_TEXT)
+        return p->cls == HAO_BR_UNKNOWN && p->src == HAO_BRS_NONE && p->argmask == 1 &&
+               p->flags == (HAO_PLAN_MASKED | HAO_PLAN_GENRESULT) ? p->raw : 0;
+    if (p->cls != HAO_BR_EXACT || p->flags != HAO_PLAN_MASKED) return 0;
+    if (p->raw == HAO_RAW_SWIFT_WORD && !p->argmask) return p->raw;
+    if (p->raw == HAO_RAW_SWIFT_VIEW && p->argmask <= 1) return p->raw;
+    return 0;
+}
+
 static const hao_plan *publish(const hao_plan *tmp, const char *name)
 {
     const hao_plan *r;
@@ -1805,6 +1946,7 @@ static const hao_plan *publish(const hao_plan *tmp, const char *name)
         hao_plan *p = arena_alloc(sizeof *p);
         if (!p) { U(); return NULL; }
         *p = *tmp;
+        p->raw = register_guard(p);
         /* names: for reports and diagnostics only */
         if (hao_bridge_counting || p->cls == HAO_BR_REFUSED || (p->swift_enum & HAO_SWIFT_ENUM_PENDING)) p->name = arena_str(name);
         r = tab_put(tmp->native, p);
@@ -2305,28 +2447,44 @@ const char *hao_not_host_code(uint64_t pc)
     return NULL;
 }
 
+static unsigned value_witness_reg(unsigned slot)
+{
+    /* destroy(value, type), storeEnumTagSinglePayload(value, tag, cases,
+     * type). The other required witnesses take their metadata in x2. */
+    return slot == 1 ? 1 : slot == 7 ? 3 : 2;
+}
+
+static bool value_witness_operands(const hao_cpu *c, unsigned slot)
+{
+    if (slot < 6) return true;
+    uint64_t cases = c->x[slot == 7 ? 2 : 1];
+    return cases && cases <= UINT32_MAX && (slot != 7 || c->x[1] <= cases);
+}
+
 /* A value witness may be private to a framework. Never guess from the
  * nearest symbol. Require a shared-cache nominal descriptor from the same
  * image as the actual entry and that type's own table pointing at the
  * entry in the applicable slot. Metadata for generic types can live off
  * image, so recheck it on each call.
  *
- * The signature, as with a named value witness in hao_swift_fixed_abi,
- * contains only indirect values and metadata. This is independent of the
- * frozen-layout checks for Optional conversion in swiftvalue.c. */
+ * The signatures, as with named value witnesses in hao_swift_fixed_abi,
+ * contain only indirect values, tags, counts and metadata. This is
+ * independent of the frozen-layout checks for Optional conversion in
+ * swiftvalue.c. */
 static void note_value_witness(hao_thread *t, hao_plan *p, const void *image)
 {
     if (!image || !hao_native_static_addr(p->native) || !hao_probe_safe(t)) return;
-    for (unsigned reg = 1; reg <= 2; reg++) {
-        uint64_t m = t->cpu.x[reg], w[3], fn[6], descriptor;
+    for (unsigned reg = 1; reg <= 3; reg++) {
+        if (reg == 3 && !value_witness_operands(&t->cpu, 7)) continue;
+        uint64_t m = t->cpu.x[reg], w[3], fn[8], descriptor;
         if (m < 4096 || (m & 7) || !hao_probe_addr_ok(m - 8) ||
             !hao_probe_read_words(t, m - 8, w, 3) || (w[1] != 0x200 && w[1] != 0x201) ||
             !hao_native_static_addr(w[2]) || (w[2] & 3) || !w[0] || (w[0] & 7) ||
-            !hao_probe_addr_ok(w[0]) || !hao_probe_read_words(t, w[0], fn, 6)) continue;
-        /* ValueWitness.def slots 0..5. Only destroy has metadata in x1. */
+            !hao_probe_addr_ok(w[0]) || !hao_probe_read_words(t, w[0], fn, 8)) continue;
+        /* ValueWitness.def's eight required function entries. */
         unsigned slot = 0;
-        while (slot < 6 && ((slot == 1) != (reg == 1) || fn[slot] != p->native)) slot++;
-        if (slot == 6 || !hao_probe_read_words(t, w[2], &descriptor, 1) ||
+        while (slot < 8 && (value_witness_reg(slot) != reg || fn[slot] != p->native)) slot++;
+        if (slot == 8 || !value_witness_operands(&t->cpu, slot) || !hao_probe_read_words(t, w[2], &descriptor, 1) ||
             (descriptor & 31) != (w[1] == 0x200 ? 17 : 18)) continue;
         hao_crit_enter();
         bool same = dyld_image_header_containing_address((const void *)(uintptr_t)w[2]) == image;
@@ -2345,7 +2503,8 @@ bool hao_bridge_witness_matches(const hao_thread *t, const hao_plan *p)
 {
     if (!hao_probe_safe(t)) return false;
     unsigned slot = p->witness_slot;
-    uint64_t m = t->cpu.x[slot == 1 ? 1 : 2], w[3], fn;
+    if (slot >= 8 || !value_witness_operands(&t->cpu, slot)) return false;
+    uint64_t m = t->cpu.x[value_witness_reg(slot)], w[3], fn;
     return m >= 4096 && !(m & 7) && hao_probe_addr_ok(m - 8) &&
            hao_probe_read_words(t, m - 8, w, 3) && w[1] == 0x200u + p->witness_kind &&
            w[2] == p->witness_descriptor && w[0] && !(w[0] & 7) && w[0] <= UINT64_MAX - 8 * slot &&

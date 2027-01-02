@@ -72,11 +72,11 @@ static inline bool hao_gmap_rest_eq(const uint64_t *e, const uint64_t *key, unsi
 }
 
 /* Lock-free lookup: the entry whose key words equal key[0..keys), or NULL. */
-static inline const uint64_t *hao_gmap_get(const hao_gmap *m, const uint64_t *key)
+static inline const uint64_t *hao_gmap_get_keys(const hao_gmap *m, const uint64_t *key, unsigned keys)
 {
     const hao_gmap_tab *t = __atomic_load_n(&m->tab, __ATOMIC_ACQUIRE);
-    if (!t || !key[0]) return NULL;
-    unsigned w = m->words, keys = m->keys;
+    if (!t || !key[0] || keys != m->keys) return NULL;
+    unsigned w = m->words;
     for (uint32_t h = hao_gmap_hash(t, key, keys), n = 0; n <= t->mask; n++, h = (h + 1) & t->mask) {
         const uint64_t *e = &t->e[(size_t)h * w];
         uint64_t k0 = __atomic_load_n(&e[0], __ATOMIC_ACQUIRE);
@@ -86,7 +86,17 @@ static inline const uint64_t *hao_gmap_get(const hao_gmap *m, const uint64_t *ke
     return NULL;
 }
 
-static inline const uint64_t *hao_gmap_get1(const hao_gmap *m, uint64_t key) { return hao_gmap_get(m, &key); }
+/* Pass a known key width through to hashing and collision checks. In
+ * particular a one-word witness PC needs no loop over additional words. */
+static inline const uint64_t *hao_gmap_get(const hao_gmap *m, const uint64_t *key)
+{
+    return hao_gmap_get_keys(m, key, m->keys);
+}
+
+static inline const uint64_t *hao_gmap_get1(const hao_gmap *m, uint64_t key)
+{
+    return hao_gmap_get(m, &key);
+}
 
 /* Writer, under the caller's lock: the entry for `key` (*fresh = false), or
  * a free slot for it in the current table (*fresh = true), which the caller

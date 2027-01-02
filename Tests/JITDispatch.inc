@@ -94,6 +94,41 @@ static void check_cache(void)
     hao_ncache_invalidate();
     ncache_put(&thread, gen, a, a+8, a+16, &plan);
     for (int i = 0; i < 6; i++) assert(!cached(keys[i]));
+
+    /* Repeated hits promote the full tuple. Exercise both a swap in a
+     * single set and a move between sets, including a stale probe. */
+    uint64_t other = 1;
+    while ((ncache_hash(other) >> 56) || !ncache_set(ncache_hash(other))) ++other;
+    for (int cross = 0; cross < 2; ++cross) {
+        memset(&thread, 0, sizeof thread);
+        uint64_t b = cross ? other : keys[1];
+        ncache_put(&thread, hao_ncache_gen, a, a+8, a+16, &plan);
+        assert(cached(a));
+        ncache_put(&thread, hao_ncache_gen, b, b+8, b+16, &plan);
+        for (int i = 0; i < 8; ++i) assert(cached(b) && cached(a));
+        assert(thread.ncache[0].pc == a && cached(b));
+        unsigned set = ncache_set(ncache_hash(b));
+        ncache_promote(&thread, 0, &thread.ncache_victim[set][0], thread.ncache_wseq - 1);
+        assert(thread.ncache[0].pc == a && !thread.ncache_owner);
+        assert(cached(b) && thread.ncache[0].pc == b);
+        uint32_t seq = thread.ncache_wseq;
+        for (int i = 0; i < 32; ++i) assert(cached(b));
+        assert(seq == thread.ncache_wseq && cached(a) && cached(a) && thread.ncache[0].pc == a);
+        assert(cached(b));
+        hao_ncache_invalidate();
+        assert(!cached(a) && !cached(b));
+    }
+    /* The primary's secondary set is full. Don't throw away a third
+     * mapping or keep attempting to move it during a long victim run. */
+    memset(&thread, 0, sizeof thread);
+    for (int i = 0; i < 5; ++i)
+        ncache_put(&thread, hao_ncache_gen, keys[i], keys[i]+8, keys[i]+16, &plan);
+    assert(cached(keys[4]));
+    ncache_put(&thread, hao_ncache_gen, other, other+8, other+16, &plan);
+    uint32_t seq = thread.ncache_wseq;
+    for (int i = 0; i < 16; ++i) assert(cached(other));
+    assert(thread.ncache_used[0] == UINT8_MAX && seq == thread.ncache_wseq);
+    for (int i = 0; i < 5; ++i) assert(cached(keys[i]));
 }
 
 static void check_dispatch(void)

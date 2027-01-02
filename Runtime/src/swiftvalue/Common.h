@@ -2,6 +2,22 @@
 #include "hao/gmap.h"
 #include "Prefix.h"
 #include <stddef.h>
+/* Only for immutable, process-lifetime entries keyed by (metadata, epoch,
+ * ...). A map keeps its old storage on growth. Publish the entry pointer,
+ * not a separately updated key and result, so a collision (including a
+ * reentrant lookup) can only cost another probe. Never cache a miss. */
+typedef struct { const uint64_t *entry[64]; } sv_type_cache;
+static inline const uint64_t *sv_cached_type(sv_type_cache *cache, const hao_gmap *map,
+                                             const uint64_t *key, unsigned keys)
+{
+    unsigned i = (unsigned)((key[0] * 0x9e3779b97f4a7c15ull) >> 58);
+    const uint64_t *e = __atomic_load_n(&cache->entry[i], __ATOMIC_ACQUIRE);
+    if (e && e[0] == key[0] && hao_gmap_rest_eq(e, key, keys)) return e;
+    e = hao_gmap_get_keys(map, key, keys);
+    if (e) __atomic_store_n(&cache->entry[i], e, __ATOMIC_RELEASE);
+    return e;
+}
+
 /* Experiment only: trusted initialized compiler metadata, matching case/field
  * schemas, Copyable values and native-compatible live references/String are
  * caller contracts. This proves selected enum storage/ownership classes; it

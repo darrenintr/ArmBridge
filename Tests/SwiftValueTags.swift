@@ -23,6 +23,8 @@ func check(_ rejected: UnsafeRawPointer? = nil, inactive: Bool = false) {
         hao_sv_collect_value_patches(type, $0.baseAddress, &patch, 1, &unresolved,
                                      1 | Int32(HAO_SV_SOURCE_GUEST), nil, &passes)
     }
+    let tags = bytes.withUnsafeBytes { hao_sv_witness_tags(type, $0.baseAddress) }
+    precondition((tags != 0) == (rejected == nil))
     precondition(unresolved == rejected)
     if rejected != nil {
         precondition(count == -1 && passes == HAO_SV_KNOWN_WRONG)
@@ -53,3 +55,34 @@ for value in [Storage.text("A long string for the row"), .link(Link())] {
     }
 }
 print("PASS: Swift value walks rechecked String/reference and Optional tags, including reserved bytes")
+
+// Non-contiguous positions on both sides of byte 255. Keep the reference
+// values alive and revisit the same plan after each failed check.
+struct Batch {
+    var a, b, c, d, e, f, g, h: Row
+}
+
+let first = Row(storage: .text("A long string for the first row"), limit: 3)
+let last = Row(storage: .link(Link()), limit: nil)
+let batch = Batch(a: first, b: last, c: first, d: last, e: first, f: last, g: first, h: last)
+let batchType = unsafeBitCast(Batch.self, to: UnsafeRawPointer.self)
+let offsets = [\Batch.a, \.b, \.c, \.d, \.e, \.f, \.g, \.h].map { MemoryLayout<Batch>.offset(of: $0)! }
+precondition(offsets.last! + limitTag > 255)
+withUnsafeBytes(of: batch) { source in
+    var copy = Array(source)
+    var patch = empty_patch(), passes: UInt32 = 0
+    let count = copy.withUnsafeBytes {
+        hao_sv_collect_value_patches(batchType, $0.baseAddress, &patch, 1, nil,
+                                     1 | Int32(HAO_SV_SOURCE_GUEST), nil, &passes)
+    }
+    precondition(count == 0 && (passes & UInt32(HAO_SV_PASS_INACTIVE)) != 0)
+    for offset in offsets {
+        for at in [offset + storageTag, offset + limitTag] {
+            copy[at] = 2
+            precondition(copy.withUnsafeBytes { hao_sv_witness_tags(batchType, $0.baseAddress) } == 0)
+            copy[at] = source[at]
+            precondition(copy.withUnsafeBytes { hao_sv_witness_tags(batchType, $0.baseAddress) } == 1)
+        }
+    }
+}
+print("PASS: Swift value witnesses rechecked all 16 nested tags after invalidation")

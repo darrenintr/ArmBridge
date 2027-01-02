@@ -28,6 +28,7 @@
 #define CPU_NATIVE_POP 0x1F0
 #define HAO_RETURN_MAGIC 0x00007ffffffff000   /* include/hao/runtime.h */
 #define HAO_RAW_UNARY_BIT 0x10000             /* include/hao/bridge.h */
+#define HAO_RAW_VIEW_BIT  0x40000
 
     .text
     .globl _hao_native_call
@@ -51,6 +52,15 @@ _hao_native_call:
     .cfi_offset %rbx, -24
     movq  %rsi, %rbx            /* cpu */
     movq  %rdi, %r15            /* fn  */
+    testq %rdx, %rdx
+    jnz   Lnative_stack
+    /* x6 and x7 are still x86 stack arguments. Five saved registers
+     * after rbp leave rsp eight bytes short of 16-byte alignment. */
+    subq  $24, %rsp
+    movups CPU_X(6)(%rbx), %xmm0
+    movaps %xmm0, 0(%rsp)
+    jmp   2f
+Lnative_stack:
     movq  %rdx, %r10            /* nstack */
     leaq  2(%r10), %rax
     shlq  $3, %rax
@@ -474,7 +484,8 @@ Lguard_pad:                     /* landing pad: registers restored by the unwind
  * long hao_eh_guard_raw(hao_seg *seg, hao_thread *t, hao_cpu *c, uint64_t fn, unsigned mask)
  * hao_eh_guard(raw step, seg, HAO_GUARD_NATIVE) without the step function: in
  * the guard, prepare object and block arguments, then fn(c->x[0..5]) (or just
- * x0 for a known unary entry) with its result stored to c->x[0]; returns 0.
+ * x0 for a known unary entry). The view ABI below also has FP and indirect results.
+ * The guard itself returns 0 on success.
  * The frame is hao_eh_guard's (rbp, then rbx =
  * seg and r12 = kind, which the personality reads), with c and fn kept below
  * it, so the landing pad the personality installs (hao_eh_guard_pad) unwinds
@@ -501,6 +512,8 @@ _hao_eh_guard_raw:
     movq  %rsi, %rdi
     cmpl  $HAO_RAW_UNARY_BIT, %r8d
     je    Lraw_unary
+    testl $HAO_RAW_VIEW_BIT, %r8d
+    jnz   Lraw_view
     testl %r8d, %r8d
     jz    Lraw_plain
     movl  %r8d, %esi            /* callback mask; ARC may receive a guest block */
@@ -517,6 +530,42 @@ Lraw_prepared:
     movq  32(%r10), %r8
     movq  40(%r10), %r9
     jmp   Lraw_invoke
+Lraw_view:
+    /* Only the synchronous Swift signatures in swift_register_mask.
+     * The low bits are an argument mask, never a C ARC selector. Keep
+     * Swift preparation and the call inside the same exception frame. */
+    movzwl %r8w, %esi
+    testl %esi, %esi
+    jz    Lview_objects
+    movl  $1, %edx              /* swiftcc */
+    callq _hao_thunk_native_args_mask
+    jmp   Lview_prepared
+Lview_objects:
+    callq _hao_swift_objects_args
+Lview_prepared:
+    movq  -24(%rbp), %r10
+    movq  CPU_X(0)(%r10), %rdi
+    movq  CPU_X(1)(%r10), %rsi
+    movq  CPU_X(2)(%r10), %rdx
+    movq  CPU_X(3)(%r10), %rcx
+    movq  CPU_X(4)(%r10), %r8
+    movq  CPU_X(5)(%r10), %r9
+    movq  CPU_X(8)(%r10), %rax
+    movsd CPU_V(0)(%r10), %xmm0
+    callq *-32(%rbp)
+    cmpb  $0, _hao_vzeroupper(%rip)
+    je    1f
+    vzeroupper
+1:
+    movq  -24(%rbp), %r10
+    movq  %rdx, CPU_X(1)(%r10)
+    movq  %rcx, CPU_X(2)(%r10)
+    movq  %r8,  CPU_X(3)(%r10)
+    movsd %xmm0, CPU_V(0)(%r10)
+    movsd %xmm1, CPU_V(1)(%r10)
+    movsd %xmm2, CPU_V(2)(%r10)
+    movsd %xmm3, CPU_V(3)(%r10)
+    jmp   Lraw_result
 Lraw_unary:
     callq _hao_swift_object_raw_arg
     movq  -24(%rbp), %r10
@@ -525,6 +574,7 @@ Lraw_invoke:
     movq  -32(%rbp), %rax
     callq *%rax
     movq  -24(%rbp), %r10
+Lraw_result:
     movq  %rax, 0(%r10)
     xorl  %eax, %eax
     leaq  -16(%rbp), %rsp

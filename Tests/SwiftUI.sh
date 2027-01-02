@@ -35,3 +35,11 @@ for mode in --host --render; do
     diff -u "$scratch/native.log" "$scratch/translated-result.log"
     cat "$scratch/native.log"
 done
+
+# The native comparison above validates the results. Check separately that
+# the translated guest really used the cached SwiftUI register guard.
+HAO_NO_AOT=1 bounded "$engine" --stats --arm-app -- "$app/Contents/MacOS/SwiftUI" --host > "$scratch/stats.log" 2>&1
+grep -Eq '^hao-swift-fast: .* view_calls=[1-9][0-9]* text_calls=[1-9][0-9]* ' "$scratch/stats.log" || {
+    tail -n 40 "$scratch/stats.log" >&2
+    exit 1
+}

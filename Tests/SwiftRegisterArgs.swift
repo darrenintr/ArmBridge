@@ -4,6 +4,9 @@ private func scanMixedArgs(_ first: UnsafeRawPointer, _ last: UnsafeRawPointer, 
 @_silgen_name("scan_one_arg")
 private func scanOneArg(_ object: UnsafeRawPointer, _ register: Int) -> Int32
 
+@_silgen_name("scan_swift_word")
+private func scanSwiftWord(_ text: String, _ scalar: Int, _ fourth: UnsafeRawPointer, _ selfWord: UnsafeRawPointer) -> Int
+
 private final class ClosureBox {
     var transform: (Int) -> Int
 
@@ -40,6 +43,17 @@ private func exerciseMixed(_ n: Int) {
 }
 
 @inline(never)
+private func exerciseSwiftWord(_ n: Int) {
+    let a = ClosureBox(n), b = ClosureBox(n + 1)
+    precondition(scanSwiftWord("你🙂", n, address(a), address(b)) == 2)
+    precondition(a.transform(100) == 100 + n && b.transform(200) == 201 + n)
+    a.reset(n)
+    b.reset(n + 1)
+    precondition(scanSwiftWord("abc", n, address(a), address(b)) == 3)
+    precondition(a.transform(100) == 100 - n && b.transform(200) == 199 - n)
+}
+
+@inline(never)
 private func exerciseOne(_ register: Int, _ n: Int) {
     let box = ClosureBox(n)
     precondition(scanOneArg(address(box), register) > 0)
@@ -51,6 +65,7 @@ private func exerciseOne(_ register: Int, _ n: Int) {
 
 for i in 1...100 {
     exerciseMixed(i)
+    exerciseSwiftWord(i)
     for register in 0...7 { exerciseOne(register, i) }
     exerciseOne(20, i)
 }

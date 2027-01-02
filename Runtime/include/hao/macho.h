@@ -52,6 +52,7 @@ struct hao_image {
     uint64_t entry;             /* LC_MAIN entry (runtime) or 0 */
     uint64_t stack_size;
     bool is_dylib, is_pie;
+    bool imports_hosting_view, imports_text_view;  /* native, main image only */
     uint64_t code_lo[HAO_MAX_RANGES], code_hi[HAO_MAX_RANGES];
     int ncode;
     /* SG_READ_ONLY segments (__DATA_CONST, __AUTH_CONST) made read-only by hao_image_seal; hao's

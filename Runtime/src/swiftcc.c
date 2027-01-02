@@ -2217,11 +2217,24 @@ static void genres_free_args(genres *g, hao_cpu *c, const void *const *args, hao
     }
 }
 
+static uint64_t string_metadata;
+
+bool hao_swift_string_borrow(uint64_t metadata)
+{
+    return metadata && metadata == __atomic_load_n(&string_metadata, __ATOMIC_RELAXED) &&
+           hao_swift_borrow_settled(metadata);
+}
+
 /* Is M metadata (not a witness table or another word next to it)? Its kind is a known metadata kind or a class's
  * isa, and the word before it is a value witness table with a consistent size, stride and alignment (a class
  * reference's: 8, 8) */
 static bool gc_metadata(uint64_t m)
 {
+    /* A frequently borrowed generic argument is Swift.String. Remember
+     * only the runtime's own constant metadata after a full validation.
+     * Heap specializations and guest metadata must always be re-read. */
+    uint64_t known = __atomic_load_n(&string_metadata, __ATOMIC_RELAXED);
+    if (known && m == known) return true;
     uint64_t kind, vwt, w[3];
     if (!m || (m & 7) || !genres_read(m, &kind, 8) || !genres_read(m - 8, &vwt, 8) || !vwt || (vwt & 7) ||
         !genres_read(vwt + 64, w, sizeof w)) return false;
@@ -2234,8 +2247,13 @@ static bool gc_metadata(uint64_t m)
     uint32_t dflags;
     switch (kind) {
     case 0x200: case 0x201: case 0x202:   /* a struct's or enum's descriptor of that kind (Optional is an enum) */
-        return genres_read(m + 8, &desc, 8) && desc && !(desc & 3) && genres_read(desc, &dflags, 4) &&
-               (dflags & 0x1f) == (kind == 0x200 ? 17u : 18u);
+        if (!genres_read(m + 8, &desc, 8) || !desc || (desc & 3) || !genres_read(desc, &dflags, 4) ||
+            (dflags & 0x1f) != (kind == 0x200 ? 17u : 18u)) return false;
+        if (!known && kind == 0x200 && size == 16 && stride == 16 &&
+            m == (uintptr_t)HAO_DLSYM("$sSSN") && hao_native_static_addr(m) &&
+            hao_native_static_addr(vwt) && hao_native_static_addr(desc))
+            __atomic_store_n(&string_metadata, m, __ATOMIC_RELAXED);
+        return true;
     case 0x301: return genres_read(m + 8, &desc, 8);   /* tuple metadata, including large tuples */
     case 0x203: case 0x300: case 0x302: case 0x303: case 0x304: case 0x305: case 0x306: case 0x307: case 0x308: return true;
     default: return false;
@@ -2312,6 +2330,15 @@ static bool gc_arguments(const genres *g, const hao_cpu *c, const void **args, c
     /* A possible layout on the stack cannot be excluded by inspecting GP
      * registers. Decline the entire call rather than omit that candidate. */
     if (base + max + s->ngen + nw > 8) return false;
+    /* Without a receiver there is exactly one candidate and no opaque
+     * self form. Check all metatype constraints and copy the current
+     * arguments straight to the caller, without accumulating alternatives. */
+    if (!s->has_self) {
+        if (!gc_offset_holds(s, c, base)) return false;
+        for (unsigned k = 0; k < s->ngen; k++) args[k] = (const void *)(uintptr_t)c->x[base + k];
+        for (unsigned k = 0; k < nw; k++) witnesses[k] = (const void *)(uintptr_t)c->x[base + s->ngen + k];
+        return true;
+    }
     bool found = false;
     for (unsigned off = 0; off <= max; off++) {
         unsigned at = base + off;

@@ -146,7 +146,7 @@ typedef struct hao_thread {
     hao_native_entry ncache[HAO_NCACHE_SLOTS];
     hao_native_entry ncache_victim[HAO_NCACHE_SETS][4];
     uint8_t ncache_next[HAO_NCACHE_SETS];
-    uint8_t ncache_used[HAO_NCACHE_SLOTS];   /* second chance on a conflict */
+    uint8_t ncache_used[HAO_NCACHE_SLOTS];   /* 0 cold, 1 primary, 2+ last secondary way, UINT8_MAX full */
     /* ncache_owner: 0, or the segment depth (depth) of the cache store in progress on this thread, set and
      * cleared by single stores (a signal handler on top of it neither probes nor stores); ncache_wseq:
      * completed stores, so a probe a handler's store interrupted sees the change */
@@ -166,6 +166,10 @@ typedef struct hao_thread {
     /* runtime.c callback_plain / callback_swift_run: the guest function native code is calling (0: none),
      * for the same records; a nested callback's is restored when it returns */
     uint64_t callback_guest;
+    uint64_t swift_projections, swift_tag_calls, swift_word_calls;  /* --stats, reporting thread */
+    uint64_t swift_witness_regs, swift_view_calls, swift_text_calls;
+    uint64_t swift_settled_calls;
+    uint64_t swift_arc_copy, swift_arc_destroy;
 } hao_thread;
 
 /* Frames at segment depth `depth` and deeper were abandoned (a nonlocal jump or an exception): a cache
@@ -198,6 +202,11 @@ typedef struct {
 #define HAO_CB_SWIFTCC 4
 /* r10 of a guest witness's signature thunk whose requirement has a Swift call map row (swiftcall.c): the row | 5 */
 #define HAO_CB_SWIFTCALL_TAG 5ull
+/* A verified Swift value witness in an absolute metadata slot (swiftvalue/Arc.c). */
+#define HAO_CB_ARC_TAG 6ull
+uint64_t hao_arc_witness_thunk(hao_image *im, uint64_t pc, unsigned slot, uint64_t size);
+bool hao_arc_witness_call(hao_cb_frame *f, uint64_t tag);
+bool hao_unwind_plain_call(uint64_t pc);
 
 typedef void (*hao_trap_fn)(hao_thread *t, uint64_t arg);
 
@@ -229,7 +238,7 @@ void hao_callback_entry(void);
 #define HAO_GUARD_ENTRY  2     /* around a whole segment */
 long hao_eh_guard(void (*fn)(void *), hao_seg *seg, long kind);
 /* bridge_x86_64.S: a NATIVE guard (hao_eh_guard's frame and landing pad) around object and masked block preparation
- * and the C call fn(x0..x5) of c, the result to x0; 1 when it stopped an exception (runtime.c raw_call) */
+ * and the call, result in x0 or the fixed Swift registers. Returns 1 on exception. */
 long hao_eh_guard_raw(hao_seg *seg, hao_thread *t, hao_cpu *c, uint64_t fn, unsigned mask);
 uint64_t hao_eh_guard_pad(void);
 long hao_raw_syscall(long num, const uint64_t args[9], uint64_t *rdx_out, int *err_out);
@@ -672,6 +681,7 @@ bool hao_wx_stub_follow(uint64_t pc, uint64_t *r10, uint64_t *r11, bool *xor10);
 void hao_thunk_native_args(hao_thread *t);
 void hao_thunk_native_blocks(hao_thread *t);
 void hao_thunk_native_blocks_gprs(hao_thread *t, unsigned gprs);
+void hao_thunk_objc_blocks(hao_thread *t, unsigned gprs, uint64_t receiver_class);
 void hao_thunk_native_code_slots(hao_thread *t, unsigned slots);   /* typed slots (hao_sig_msgsend_facts) */
 void hao_blocks_register_image(hao_image *img);
 bool hao_blocks_heal(uint64_t a0, uint64_t target);
@@ -745,6 +755,7 @@ bool hao_swift_gencall_opaque_requirements(const char *d);
 typedef struct { void *copy; uint64_t dest; const void *target; } hao_dyncast_call;
 bool hao_swift_dyncast_before(hao_cpu *c, uint64_t native, hao_dyncast_call *k);
 void hao_swift_dyncast_after(hao_cpu *c, hao_dyncast_call *k);
+bool hao_swift_string_borrow(uint64_t metadata);
 bool hao_swift_genres_call(hao_cpu *c, uint64_t native, hao_genres_call *call);
 void hao_swift_genres_result(hao_cpu *c, hao_genres_call *call);
 /* Native View modifiers (swiftcc.c): a native protocol extension method of
@@ -892,6 +903,7 @@ bool hao_footprint_limit(uint64_t *footprint, uint64_t *limit);
 void hao_swift_object_prepare(uint64_t object);
 void hao_objc_prepare_generic_class(uint64_t metadata);
 void hao_swift_objects_args(hao_thread *t);
+bool hao_swift_objects_observed(void);
 void hao_swift_objects_raw_args(hao_thread *t);
 void hao_swift_object_raw_arg(hao_thread *t);
 /* a value of struct or tuple TYPE guest code made, lent to native Swift code: its closure fields get Swift entries */

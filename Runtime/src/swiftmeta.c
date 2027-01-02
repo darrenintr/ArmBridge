@@ -185,7 +185,7 @@ const char *hao_swiftmeta_slot_kind(int k) { return k >= 0 && k < HAO_SK_N && sl
 
 typedef struct {
     hao_image *img;
-    struct ent { uint64_t field, target; uint8_t kind, abs; uint64_t bridge; } *e;
+    struct ent { uint64_t field, target; uint8_t kind, abs, arc_size, arc_slot; uint64_t bridge; } *e;
     size_t n, cap;
     struct ent *a;          /* absolute slots (value witness tables, witness table patterns) */
     size_t na, capa;
@@ -376,7 +376,18 @@ static void note_vwt(walk *w, uint64_t vwt, bool en)
     }
     w->vwt[w->nv].vwt = vwt;
     w->vwt[w->nv++].en = en;
-    for (int k = 0; k < 8; k++) note_abs(w, vwt + 8ull * k, K_VWT);
+    uint64_t size;
+    if (en || hao_opt.no_leaf || hao_bridge_counting || !rd64(w, vwt + 64, &size) || size > UINT8_MAX) size = 0;
+    for (int k = 0; k < 8; k++) {
+        size_t before = w->na;
+        note_abs(w, vwt + 8ull * k, K_VWT);
+        /* Only these static, non-enum witness slots have the required
+         * argument and result contract. Never infer it from a code address. */
+        if (size && k <= 2 && w->na > before) {
+            w->a[before].arc_size = (uint8_t)size;
+            w->a[before].arc_slot = (uint8_t)k;
+        }
+    }
     if (en) for (int k = 11; k < 14; k++) note_abs(w, vwt + 8ull * k, K_VWT);
 }
 
@@ -1169,7 +1180,9 @@ static int cmp_field(const void *a, const void *b)
 
 /* ----------------------------------------------------------------- image */
 
-/* The absolute slots get the plain thunk fnslots.c would give them later.
+/* Absolute slots normally get the plain thunk fnslots.c would give them later.
+ * Verified ARC witnesses can share a specialized thunk for identical
+ * targets with the same slot and size. Guest calls still see the original PC.
  * fnslots.c keeps the guest address of a function whose address the
  * image's code materializes (pointer identity: C code compares a table
  * slot with &f). A value witness table or witness table pattern slot is
@@ -1192,6 +1205,8 @@ static void abs_slots(walk *w)
     for (size_t k = 0; k < w->na; k++) if (!nf || fn[nf - 1] != w->a[k].target) fn[nf++] = w->a[k].target;
     hao_fnslots_address_taken(w->img, fn, nf, taken);
     size_t m = 0, f = 0;
+    uint64_t last_target = 0, last_thunk = 0;
+    unsigned last_size = 0, last_slot = 0;
     for (size_t k = 0; k < w->na; k++) {
         while (fn[f] != w->a[k].target) f++;
         if (taken[f]) {
@@ -1201,7 +1216,18 @@ static void abs_slots(walk *w)
                         kinds[w->a[k].kind].name, (unsigned long long)(w->a[k].field - w->img->slide),
                         (unsigned long long)(w->a[k].target - w->img->slide));
         }
-        uint64_t t = hao_thunk_for(w->a[k].target);
+        const struct ent *entry = &w->a[k];
+        uint64_t t = 0;
+        if (entry->arc_size) {
+            if (last_target != entry->target || last_size != entry->arc_size || last_slot != entry->arc_slot) {
+                last_target = entry->target;
+                last_size = entry->arc_size;
+                last_slot = entry->arc_slot;
+                last_thunk = hao_arc_witness_thunk(w->img, last_target, last_slot, last_size);
+            }
+            t = last_thunk;
+        }
+        if (!t) t = hao_thunk_for(entry->target);
         if (t == w->a[k].target) { st_unplaced++; continue; }   /* thunk table full (logged) */
         w->a[m] = w->a[k];
         w->a[m++].target = t;

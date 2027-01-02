@@ -5518,7 +5518,7 @@ static bool t_simd_scalar(tctx *t, uint32_t i, uint64_t pc)
  * and rebinding are seen as the stub would see them) and then calls the fused stub (build_stubs) instead
  * of chaining to the stub's block: no block of its own, no jump-cache miss for a native callee, and the
  * return comes back here, to a chained exit to the return address, instead of through the jump cache.
- * The callee is classified at runtime: a settled native target or an Objective-C send uses
+ * The callee is classified at runtime: a settled native target or a selected synchronous trap uses
  * hao_native_from_code's NATIVE guard and per-call checks. Other traps return to the dispatcher.
  * Guest code and unclassified targets take the probe stub. The decision to fuse uses only the guest's
  * code and its image's ranges (immutable while the image
@@ -8192,8 +8192,8 @@ static void build_stubs(void)
      * never a wrong jump.
      *
      * Before leaving, a miss asks hao_native_from_code (runtime.c) to make
-     * the call itself for a known native function or a registered message
-     * send. rsp is 16-aligned here, as at a helper call; rbx
+     * the call itself for a known native function or a selected synchronous
+     * trap. rsp is 16-aligned here, as at a helper call; rbx
      * and r12 survive the call by the host ABI, and nothing else lives in a
      * host register at a block boundary. Made, the call leaves cpu.pc at
      * the return address, which is looked up in the jump cache and else
@@ -8316,7 +8316,7 @@ static void build_stubs(void)
      * own work, with rax = the slot's value (the branch target, already in cpu.pc), x30 the BL's
      * return address, NZCV in memory. A target whose jump-cache slot names it is guest code: it goes
      * there, as exit_indirect would. BLR checks inline, then calls fused_miss_stub on a miss.
-     * A known native target or a registered message send is called as the probe
+     * A known native target or a selected synchronous trap is called as the probe
      * stub calls it (hao_native_fused, hao_native_from_code's work), and when the call returned to x30 the
      * stub returns to the call site, which goes on at that address. Other traps leave directly.
      * Everything else (a callback's end, guest code not in the jump cache,
@@ -8346,7 +8346,7 @@ static void build_stubs(void)
     x_alu_ri(&b, XSUB, 1, RSP, 8);
     fr[nfr++] = (cfa_row){(uint32_t)(xb_len(&b) - fused_at), 80};
     /* Pass the live target. native_from_code checks the callback sentinel
-     * and admits only the message-send handler among trap slots. */
+     * and checks the registered trap handler before calling it. */
     x_mov_rr(&b, 1, RSI, RAX);
     x_mov_rr(&b, 1, RDI, RBX);
     x_mov_ri(&b, RAX, (uint64_t)(uintptr_t)hao_native_fused);

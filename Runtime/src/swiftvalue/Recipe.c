@@ -2709,7 +2709,25 @@ typedef struct {
     field_operation operation;
     flat_plan *payload;   /* owned, immutable present-payload program; never a live value */
 } flat_leaf;
-struct flat_plan { uint32_t n, passes, aggregate, tags_only; flat_leaf leaf[]; };
+struct flat_plan {
+    uint32_t n, passes;
+    bool aggregate, tags_only, indexed;
+    flat_leaf leaf[];
+};
+
+/* A root witness only needs tag positions. Append them to the same
+ * allocation as the complete walk so a copy or destroy does not pull a
+ * separate full reflection record into cache for each live byte. */
+static size_t flat_bytes(size_t n)
+{
+    return sizeof(flat_plan) + (n ? n : 1) * sizeof(flat_leaf);
+}
+
+static const uint64_t *tag_positions(const flat_plan *plan)
+{
+    return (const uint64_t *)((const unsigned char *)plan + flat_bytes(plan->n));
+}
+
 enum { FLAT_MAX_LEAVES = 4096, FLAT_PAYLOAD_DEPTH = 16 };
 static hao_gmap flat_plans = HAO_GMAP_INIT(5, 4, 8, 16);   /* (metadata, generation, depth|mode, known_layout) -> plan */
 
@@ -2976,7 +2994,7 @@ static flat_plan *flat_payload(reflection *r, const flat_leaf *parent, unsigned 
         field_operation operation = field_operation_for(r,type,depth);
         if (operation.op && (plan = malloc(sizeof *plan + sizeof(flat_leaf)))) {
             *remaining -= 1;
-            plan->n = 1; plan->passes = 0; plan->aggregate = plan->tags_only = 0;
+            *plan = (flat_plan){.n = 1};
             flat_leaf *l = &plan->leaf[0];
             *l = (flat_leaf){.type = type, .parent = parent->type, .depth = depth, .operation = operation};
             l->payload = flat_payload(r,l,level + 1,remaining);
@@ -2996,7 +3014,7 @@ static flat_plan *flat_build_nested(reflection *r, const void *type, unsigned de
     flat_plan *plan = malloc(sizeof *plan + lcap * sizeof(flat_leaf));
     unsigned passes = 0;
     int ok = plan != NULL;
-    if (plan) { plan->n = 0; plan->aggregate = plan->tags_only = 1; }
+    if (plan) *plan = (flat_plan){.aggregate = true, .tags_only = true};
     if (ok) s[n++] = (frame){type, 0, depth, 0, known_fields(r,type)};
     while (ok && n) {
         frame *f = &s[n - 1];
@@ -3053,9 +3071,18 @@ static flat_plan *flat_build_nested(reflection *r, const void *type, unsigned de
     }
     if (s != local) free(s);
     if (!ok) { flat_free(plan); return NULL; }
-    flat_plan *t = realloc(plan,sizeof *plan + (nl ? nl : 1) * sizeof(flat_leaf));
+    bool index = nl && !level && !depth && plan->tags_only && !r->known_layout &&
+                 r->existentials && !r->boxed && !r->opaque && r->source == HAO_SV_SOURCE_GUEST;
+    size_t size = flat_bytes(nl);
+    flat_plan *t = realloc(plan, size + (index ? nl * sizeof(uint64_t) : 0));
     if (t) plan = t;
     plan->n = (uint32_t)nl;
+    if (t && index) {
+        uint64_t *at = (uint64_t *)((unsigned char *)plan + size);
+        for (size_t i = 0; i < nl; ++i)
+            at[i] = plan->leaf[i].offset + plan->leaf[i].operation.at;
+        plan->indexed = true;
+    }
     plan->passes = passes;
     return plan;
 }
@@ -3096,15 +3123,23 @@ static int root_tags(uint64_t gen, const void *type, const unsigned char *value,
      * functions and nominals. Re-read the live tags before allocating or
      * initializing a full reflection context for every copy and destroy. */
     static const reflection guest = {.existentials = 1, .source = HAO_SV_SOURCE_GUEST};
+    static sv_type_cache recent;
     uint64_t key[4] = {(uint64_t)(uintptr_t)type, gen, flat_mode(&guest,0), 0};
-    const uint64_t *e = hao_gmap_get(&flat_plans,key);
+    const uint64_t *e = sv_cached_type(&recent,&flat_plans,key,4);
     const flat_plan *p = e ? (const flat_plan *)(uintptr_t)e[4] : NULL;
     if (!p || !p->tags_only) return 0;
+    if (!result && p->indexed) {
+        const uint64_t *at = tag_positions(p);
+        for (uint32_t i = 0; i < p->n; ++i)
+            if (value[at[i]] > 1) return 0;
+        return 1;
+    }
     unsigned passes = p->passes;
     for (uint32_t i = 0; i < p->n; ++i) {
         const flat_leaf *l = p->leaf + i;
         unsigned tag = value[l->offset + l->operation.at];
         if (tag > 1) return 0;
+        if (!result) continue;   /* a witness only needs the validity of the live tags */
         passes |= l->operation.op == FIELD_STRING_REFERENCE ? HAO_SV_PASS_IDENTICAL :
                   tag ? HAO_SV_PASS_INACTIVE : l->operation.payload_pass;
     }

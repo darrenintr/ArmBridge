@@ -57,6 +57,16 @@ int main(void)
             if (seen != 7 * i) return 5;
         }
 
+        // A block may be self, even when a previously seen -copy has
+        // no explicit argument registers. Vary the capture on each hit.
+        for (NSInteger i = 1; i <= 4; ++i) {
+            __unsafe_unretained NSInteger (^stack)(NSInteger) = ^NSInteger(NSInteger x) { return i + x; };
+            NSInteger (^copy)(NSInteger) = [stack copy];
+            if (copy(7) != i + 7) return 6;
+            NSNumber *value = [NSNumber numberWithInteger:-i];
+            if (value.charValue != -i || value.shortValue != -i || !value.boolValue) return 7;
+        }
+
         uint64_t start = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
         NSUInteger sum = 0;
         for (int i = 0; i < 100000; ++i)

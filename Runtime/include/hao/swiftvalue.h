@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include "hao/swift_reverse.h"
 struct hao_thread;
+struct hao_plan;
 struct hao_swift_value_plan;
 typedef struct hao_swift_value_scope {
     struct hao_swift_value_scope *previous;
@@ -17,7 +18,7 @@ bool hao_swift_value_native(struct hao_thread *, uint64_t pc);
  * set up once the Swift runtime is loaded (per guest image, idempotent); a
  * call target inside [lo, hi] may be one. */
 void hao_swift_witness_setup(void);
-bool hao_swift_witness_native(struct hao_thread *, uint64_t pc);
+bool hao_swift_witness_native(struct hao_thread *, uint64_t pc, const struct hao_plan *plan);
 extern uint64_t hao_swift_witness_lo, hao_swift_witness_hi;
 /* The first guest call of the native function at PC (no exported name): if
  * it is a frozen native struct's value witness called through that struct's
@@ -37,6 +38,8 @@ uint64_t hao_swift_witness_lost(void);
  * function's result): its outer nils in the guest's encoding where guest code
  * reads them inline. True if a word changed. */
 bool hao_swift_native_result_to_guest(const void *type, void *value);
+/* Only a cached proof for this metadata and the current walk epoch. */
+bool hao_swift_borrow_settled(uint64_t metadata);
 /* VALUE of TYPE, which guest code made and lends to a native function for one
  * call: NULL to lend it as it is, else a copy with its nils in the native
  * encoding to lend instead (free it after the call). */

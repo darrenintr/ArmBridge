@@ -2,12 +2,14 @@
  * bundle. Use artwork from the native wrapper. Keep AppKit optional, and
  * never create an application or change an agent's activation policy. */
 #import <AppKit/AppKit.h>
+#include "ui_symbols.h"
 #import "app_role.h"
 #import <objc/runtime.h>
 #import <dlfcn.h>
 #import <dispatch/dispatch.h>
 #import <libproc.h>
 #import <sys/stat.h>
+#include <time.h>
 
 static NSImage *wrapper_image(const char *root) {
     Class strings = objc_lookUpClass("NSString");
@@ -60,41 +62,131 @@ static bool editor_ready(NSApplication *app, NSTextInputContext *context, Class 
         !view.inLiveResize && !view.hasMarkedText && NSEqualRanges(view.selectedRange, NSMakeRange(0, 0));
 }
 
+typedef struct {
+    __typeof__(&CFRunLoopObserverCreateWithHandler) create;
+    __typeof__(&CFRunLoopAddObserver) add;
+    __typeof__(&CFRunLoopGetMain) main_loop;
+    __typeof__(&CFRelease) release;
+    __typeof__(&CFRunLoopWakeUp) wake;
+    CFRunLoopMode *mode;
+} idle_api;
+
+/* Activation and its follow-ups all run on the main thread. Reuse the
+ * system entries across turns, but never retain a partial lookup or pin
+ * pointers from an unknown provider in the global fallback. */
+static bool idle_functions(idle_api *api) {
+    static idle_api cached;
+    if (cached.create) { *api = cached; return true; }
+    void *cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",
+                      RTLD_NOLOAD | RTLD_LOCAL | RTLD_LAZY);
+    void *scope = cf ? cf : RTLD_DEFAULT;
+    *api = (idle_api){
+        .create = dlsym(scope, "CFRunLoopObserverCreateWithHandler"),
+        .add = dlsym(scope, "CFRunLoopAddObserver"),
+        .main_loop = dlsym(scope, "CFRunLoopGetMain"),
+        .release = dlsym(scope, "CFRelease"),
+        .wake = dlsym(scope, "CFRunLoopWakeUp"),
+        .mode = dlsym(scope, "kCFRunLoopDefaultMode")
+    };
+    if (cf) dlclose(cf);
+    if (!api->create || !api->add || !api->main_loop || !api->release || !api->mode || !*api->mode)
+        return false;
+    if (cf && api->wake) cached = *api;
+    return true;
+}
+
+static bool when_idle(bool follow_up, void (^work)(void)) {
+    /* One shot in the default mode only. No work during event tracking,
+     * and no observer on subsequent keystrokes or selection changes. */
+    idle_api api;
+    if (!idle_functions(&api)) return false;
+    CFRunLoopObserverRef observer = api.create(NULL, kCFRunLoopBeforeWaiting, false, INT_MAX,
+        ^(CFRunLoopObserverRef token, CFRunLoopActivity activity) { work(); });
+    if (!observer) return false;
+    CFRunLoopRef loop = api.main_loop();
+    api.add(loop, observer, *api.mode);
+    api.release(observer);
+    /* An observer added from BeforeWaiting cannot run until the next
+     * turn. On a quiet window the first key could be the event that
+     * finally wakes it. Request one more turn for each follow-up only.
+     * Pending events still run before the next idle check. */
+    if (follow_up && api.wake) api.wake(loop);
+    return true;
+}
+
+/* Only finish layout already pending on the nearest SwiftUI host of the
+ * focused editor. Never dirty a view, query fittingSize, search siblings
+ * or force a window-wide pass. Unknown host classes stay on demand. */
+static NSView *editor_host(NSView *editor) {
+    static const char prefix[] = "_TtGC7SwiftUI13NSHostingView";
+    if (editor.hiddenOrHasHiddenAncestor) return nil;
+    for (NSView *v = editor.superview; v; v = v.superview) {
+        if (strncmp(class_getName(object_getClass(v)), prefix, sizeof prefix - 1)) continue;
+        return v.window == editor.window && !v.inLiveResize ? v : nil;
+    }
+    return nil;
+}
+
+/* Prime line breaking only after the editor's host is clean. A short
+ * fixed string exercises wrapping without reading, inserting or drawing
+ * any text in the editor. Keep AppKit optional for command-line guests. */
+static void prepare_line_breaking(void) {
+    Class strings = objc_lookUpClass("NSString");
+    NSString *sample = [strings stringWithUTF8String:"ab"];
+    if (![sample respondsToSelector:@selector(boundingRectWithSize:options:attributes:context:)]) return;
+    /* Use the UI font on the same pass. A nil attribute dictionary leaves
+     * the first system-font line to be shaped during the first edit. */
+    NSString **key = hao_appkit_symbol("NSFontAttributeName");
+    NSFont *font = [objc_lookUpClass("NSFont") systemFontOfSize:0];
+    NSDictionary *attrs = font && key && *key
+        ? [objc_lookUpClass("NSDictionary") dictionaryWithObject:font forKey:*key] : nil;
+    (void)[sample boundingRectWithSize:NSMakeSize(12, 64) options:NSStringDrawingUsesLineFragmentOrigin
+                           attributes:attrs context:nil];
+}
+
 static void schedule_input(NSApplication *app) {
     if (!input_prefetch || input_scheduled || !app.active || app.hidden || !app.keyWindow.visible ||
         app.activationPolicy != NSApplicationActivationPolicyRegular) return;
-    /* One shot in the default mode only. No work during event tracking,
-     * and no observer on subsequent keystrokes or selection changes. */
-    __typeof__(&CFRunLoopObserverCreateWithHandler) create = dlsym(RTLD_DEFAULT, "CFRunLoopObserverCreateWithHandler");
-    __typeof__(&CFRunLoopAddObserver) add = dlsym(RTLD_DEFAULT, "CFRunLoopAddObserver");
-    __typeof__(&CFRunLoopGetMain) main_loop = dlsym(RTLD_DEFAULT, "CFRunLoopGetMain");
-    __typeof__(&CFRelease) release = dlsym(RTLD_DEFAULT, "CFRelease");
-    CFRunLoopMode *mode = dlsym(RTLD_DEFAULT, "kCFRunLoopDefaultMode");
-    if (!create || !add || !main_loop || !release || !mode || !*mode) return;
-    CFRunLoopObserverRef observer = create(NULL, kCFRunLoopBeforeWaiting, false, INT_MAX,
-        ^(CFRunLoopObserverRef token, CFRunLoopActivity activity) {
-            Class contexts = objc_lookUpClass("NSTextInputContext");
-            NSTextInputContext *context = [contexts currentInputContext];
-            Class text = objc_lookUpClass("NSTextView");
-            if (editor_ready(app, context, text)) {
-                input_prefetch = false;
-                [context invalidateCharacterCoordinates];
-                /* Even without automatic correction, AppKit's first
-                 * didChangeTextInRange: can synchronously load the
-                 * spelling services menu. Only initialize the singleton
-                 * at idle. Never request a check or pass it any text.
-                 * Cursor setup above may have reentered the run loop. */
+    input_scheduled = when_idle(false, ^{
+        Class contexts = objc_lookUpClass("NSTextInputContext");
+        NSTextInputContext *context = [contexts currentInputContext];
+        Class text = objc_lookUpClass("NSTextView");
+        if (editor_ready(app, context, text)) {
+            input_prefetch = false;
+            [context invalidateCharacterCoordinates];
+            /* Even without automatic correction, AppKit's first
+             * didChangeTextInRange: can load the spelling services menu.
+             * Leave the next turn available for input and drawing. Only
+             * initialize the singleton if this editor is still idle. No
+             * timer, check request, or transfer of the editor's text. */
+            if (context == [contexts currentInputContext]) when_idle(true, ^{
+                if (context != [contexts currentInputContext] || !editor_ready(app, context, text)) return;
                 Class checker = objc_lookUpClass("NSSpellChecker");
-                if (checker && ![checker sharedSpellCheckerExists] &&
-                    context == [contexts currentInputContext] && editor_ready(app, context, text))
-                    (void)[checker sharedSpellChecker];
-            }
-            input_scheduled = false;
-        });
-    if (!observer) return;
-    input_scheduled = true;
-    add(main_loop(), observer, *mode);
-    release(observer);
+                if (checker && ![checker sharedSpellCheckerExists]) (void)[checker sharedSpellChecker];
+                if (context != [contexts currentInputContext] || !editor_ready(app, context, text)) return;
+                NSView *host = editor_host((NSView *)context.client);
+                if (host) when_idle(true, ^{
+                    if (context != [contexts currentInputContext] || !editor_ready(app, context, text)) return;
+                    if (host != editor_host((NSView *)context.client)) return;
+                    /* Spend this turn on at most one operation. If AppKit
+                     * already finished layout, no fourth observer or wake
+                     * is needed. A layout can change focus or dirty the
+                     * host again, so keep the full recheck after it. */
+                    if (!host.needsLayout) {
+                        prepare_line_breaking();
+                        return;
+                    }
+                    [host layoutSubtreeIfNeeded];
+                    when_idle(true, ^{
+                        if (context != [contexts currentInputContext] || !editor_ready(app, context, text)) return;
+                        if (host == editor_host((NSView *)context.client) && !host.needsLayout)
+                            prepare_line_breaking();
+                    });
+                });
+            });
+        }
+        input_scheduled = false;
+    });
 }
 
 static void observe_role(NSApplication *app) {
@@ -105,7 +197,7 @@ static void observe_role(NSApplication *app) {
     if (!center || !main) return;
     const char *events[] = {"NSApplicationDidBecomeActiveNotification", "NSWindowDidBecomeKeyNotification"};
     for (unsigned i = 0; i < sizeof events / sizeof *events; ++i) {
-        NSString **name = dlsym(RTLD_DEFAULT, events[i]);
+        NSString **name = hao_appkit_symbol(events[i]);
         if (name && *name)
             [center addObserverForName:*name object:i ? nil : app queue:main
                 usingBlock:^(NSNotification *note) {
@@ -124,7 +216,7 @@ static void install_ui(void *context) {
     char *root = context;
     static unsigned retries;
     @autoreleasepool {
-        NSApplication **application = dlsym(RTLD_DEFAULT, "NSApp");
+        NSApplication **application = hao_appkit_symbol("NSApp");
         if (!application || !*application) {
             if (retries++ < 8) {
                 dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 250*NSEC_PER_MSEC),
@@ -148,7 +240,7 @@ static void install_ui(void *context) {
                 const char *events[] = {"NSApplicationDidFinishLaunchingNotification",
                                         "NSApplicationDidBecomeActiveNotification"};
                 for (unsigned i = 0; i < sizeof events / sizeof *events; ++i) {
-                    NSString **name = dlsym(RTLD_DEFAULT, events[i]);
+                    NSString **name = hao_appkit_symbol(events[i]);
                     if (name && *name)
                         [center addObserverForName:*name object:app queue:[queues mainQueue]
                             usingBlock:^(NSNotification *note) { apply_icon(note.object, icon); }];
@@ -159,20 +251,63 @@ static void install_ui(void *context) {
     free(root);
 }
 
-void hao_app_setup(const char *guest, const char *app_root, bool prefetch, bool stats) {
+/* The first AppKit input-coordinate update may discover Metal devices
+ * synchronously while creating the cursor window. Overlap discovery with
+ * the editor's startup. No AppKit objects, driver paths or device choice
+ * cross the queue, and a missing framework stays unloaded. */
+static void prepare_editor_devices(void *unused) {
+    const char *metal = "/System/Library/Frameworks/Metal.framework/Versions/A/Metal";
+    void *handle = dlopen(metal, RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD);
+    if (!handle) return;
+    @autoreleasepool {
+        NSArray *(*copy_devices)(void) = dlsym(handle, "MTLCopyAllDevices");
+        if (copy_devices) [copy_devices() release];
+    }
+    dlclose(handle);
+}
+
+static bool (*prepare_space)(uintptr_t);
+static void (*completed_layout)(uintptr_t, uint64_t);
+static uintptr_t pending_host;
+
+void hao_app_will_layout(uintptr_t host) {
+    /* Main thread only. This is an identity token, never dereferenced. */
+    pending_host = prepare_space && prepare_space(host) ? host : 0;
+}
+
+uint64_t hao_app_layout_start(uintptr_t host) {
+    if (!completed_layout || !host || host != pending_host) return 0;
+    return clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+}
+
+void hao_app_did_layout(uintptr_t host, uint64_t started) {
+    if (!completed_layout || !started || !host || host != pending_host) return;
+    pending_host = 0;
+    completed_layout(host, started);
+}
+
+void hao_app_setup(const char *guest, const char *app_root, bool prefetch, bool stats, bool editor) {
     size_t len = strlen(app_root);
     const char *macos = "/Contents/MacOS/";
     if (strncmp(guest, app_root, len) || strncmp(guest + len, macos, strlen(macos)) ||
         strchr(guest + len + strlen(macos), '/')) return;
     if ((prefetch || stats) && !strstr(app_root, ".app/Contents/Helpers/") && !strstr(app_root, ".app/Contents/XPCServices/") &&
-        dlsym(RTLD_DEFAULT, "$s7SwiftUI13NSHostingViewCMn")) {
+        hao_hosting_view_descriptor()) {
         input_prefetch = prefetch;
+        if (prefetch && editor)
+            dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), NULL, prepare_editor_devices);
         void (*start)(bool, bool) = dlsym(RTLD_DEFAULT, "hao_window_space_start");
-        if (start) start(prefetch, stats);
+        if (start) {
+            start(prefetch, stats);
+            if (prefetch) {
+                prepare_space = dlsym(RTLD_DEFAULT, "hao_window_space_prepare");
+                completed_layout = dlsym(RTLD_DEFAULT, "hao_window_space_layout");
+            }
+        }
     }
     const char *marker = strstr(guest, ".app/Contents/Resources/ArmBridgeOriginal/");
     if (!marker) {
-        if (!strstr(app_root, ".app/Contents/Helpers/") && dlsym(RTLD_DEFAULT, "NSApp"))
+        if (!strstr(app_root, ".app/Contents/Helpers/") && hao_appkit_symbol("NSApp"))
             dispatch_async_f(dispatch_get_main_queue(), NULL, install_ui);
         return;
     }

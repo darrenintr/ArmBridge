@@ -1657,11 +1657,15 @@ void hao_note_native_block(uint64_t block);   /* blocks.c */
 /* After a native method returned through the register bridge: extend a
  * BOOL/char/short result ('c' is BOOL on x86_64) as arm64 callers expect,
  * and learn the signature of a native block it returned. */
-static void msgsend_result(hao_cpu *c, const char *enc)
+static inline void msgsend_result_with(hao_cpu *c, const char *enc, char nk)
 {
-    char nk = hao_narrowret_kind_for_enc(enc);
     if (nk) c->x[0] = hao_narrowret_extend(c->x[0], nk);
     else if (enc && enc[0] == '@' && enc[1] == '?' && c->x[0]) hao_note_native_block(c->x[0]);
+}
+
+static void msgsend_result(hao_cpu *c, const char *enc)
+{
+    msgsend_result_with(c, enc, hao_narrowret_kind_for_enc(enc));
 }
 
 /* A function pointer a native method returns that is one of hao's entry points for a guest function
@@ -1682,13 +1686,14 @@ static SEL sel_vwb, sel_vwt, sel_iwb, sel_gv, sel_gvs, sel_objctype;   /* NSValu
 static IMP imp_root_fts;
 static Class cls_invocation;
 static SEL bundle_is_loaded;
-static SEL workspace_open_app;
+static SEL workspace_open_app, layout_subtree;
 static void msgsend_init(void)   /* before the first guest objc_msgSend: its import's binding */
 {
     for (size_t k = 0; k < sizeof va_sels / sizeof *va_sels; k++)   /* published by sel_setarg's release below */
         __atomic_store_n(&va_sel_cache[k], sel_registerName(va_sels[k].sel), __ATOMIC_RELAXED);
     bundle_is_loaded = sel_registerName("isLoaded");
     workspace_open_app = sel_registerName("openApplicationAtURL:configuration:completionHandler:");
+    layout_subtree = sel_registerName("layoutSubtreeIfNeeded");
     sel_fts = sel_registerName("forwardingTargetForSelector:");
     imp_root_fts = class_getMethodImplementation(objc_getClass("NSObject"), sel_fts);
     sel_msfs = sel_registerName("methodSignatureForSelector:");
@@ -1872,7 +1877,8 @@ typedef struct msg_record {
     uint32_t checked;           /* the epoch (low 32 bits) types was last found current at (atomic; 0: never) */
     uint16_t codeslots;
     uint8_t va_list_arg, va_g, va_f, gprs;
-    bool simple, fnret, memret, varsniff, enum_candidate;
+    char narrow;               /* return extension for this exact encoding */
+    bool simple, fnret, memret, varsniff, enum_candidate, noargs;
     bool va_candidate;          /* the selector can have a variadic recipe: va_plan decides at each message */
 } msg_record;
 
@@ -1994,11 +2000,17 @@ static void msg_rec_make(msg_record *r, hao_thread *t, id recv, Class cls, SEL s
     r->codeslots = (uint16_t)codeslots;   /* hsig keeps 16 slots */
     r->gprs = (uint8_t)hao_sig_msgsend_gprs(r->sig, sel ? sel_getName(sel) : NULL);
     r->va_list_arg = (uint8_t)va_list_arg(r->enc);
+    r->narrow = hao_narrowret_kind_for_enc(r->enc);
     if (imp == _objc_msgForward && r->memret) imp = (IMP)_objc_msgForward_stret;   /* the IMP msgsend calls */
     *fresh = false;
     int g = 0, f = 0;
     r->varsniff = !hao_opt.no_varsniff &&
                   hao_varsniff_imp((uint64_t)(uintptr_t)imp, !hao_bridge_in_signal_handler(t), &g, &f, fresh);
+    /* gprs == 2 alone also matches methods taking FP arguments. Require
+     * a complete self/_cmd signature and a selector with no parameters.
+     * Preserve forwarding and every potential variadic path. */
+    r->noargs = !forwarded && r->simple && r->gprs == 2 && !r->varsniff &&
+                !r->va_candidate && !r->va_list_arg && !strchr(sel_getName(sel), ':');
     r->va_g = (uint8_t)g;
     r->va_f = (uint8_t)f;
 }
@@ -2159,7 +2171,11 @@ static int msgsend(hao_thread *t, uint64_t kind)
     /* Preserve first-send ordering and the full scan on forwarding,
      * record misses and signal-handler lookups (possibly stale types).
      * Unnamed Apple arm64 varargs are passed on the stack. */
-    hao_thunk_native_blocks_gprs(t, r && !t->sig_depth ? r->gprs : 8);
+    unsigned gprs = r && !t->sig_depth ? r->gprs : 8;
+    if (kind == 0 && cls && gprs >= 2 && gprs < 8)
+        hao_thunk_objc_blocks(t, gprs, (uintptr_t)cls);
+    else
+        hao_thunk_native_blocks_gprs(t, gprs);
     /* argument conversions by class and selector, once for every native path below (a variadic
      * one too: -[NSUnarchiver decodeValuesOfObjCTypes:]) */
     unsigned enum_result = !r || r->enum_candidate ? hao_objc_enum_args(c, 0, false) : 0;
@@ -2218,7 +2234,7 @@ static int msgsend(hao_thread *t, uint64_t kind)
             if (fa && fa->first == -1 && fa->fmt + 2 < argi) c->x[fa->fmt + 2] = hao_fmt_fix(fa->kind, c->x[fa->fmt + 2], &fx);
             hao_native_invoke((uint64_t)(uintptr_t)imp, c, 16);
             hao_fmt_done(&fx);
-            msgsend_result(c, enc);
+            msgsend_result_with(c, enc, r->narrow);
             return MSG_NATIVE;
         }
     }
@@ -2229,8 +2245,21 @@ static int msgsend(hao_thread *t, uint64_t kind)
         return MSG_NATIVE;
     }
     uint64_t arg = c->x[2];
-    hao_native_invoke((uint64_t)(uintptr_t)imp, c, 16);
-    msgsend_result(c, enc);
+    /* layoutSubtreeIfNeeded and fittingSize still execute their actual
+     * IMP on every request. Omit the speculative guest stack copy only
+     * on a known no-argument call with current method information. */
+    uint64_t layout_start = 0;
+    if (__builtin_expect(sel == layout_subtree, 0) && !kind && r->noargs &&
+        !hao_bridge_in_signal_handler(t) && pthread_main_np()) {
+        extern uint64_t hao_app_layout_start(uintptr_t host);
+        layout_start = hao_app_layout_start((uintptr_t)recv);
+    }
+    hao_native_invoke((uint64_t)(uintptr_t)imp, c, r->noargs && !t->sig_depth ? 0 : 16);
+    if (__builtin_expect(layout_start != 0, 0)) {
+        extern void hao_app_did_layout(uintptr_t host, uint64_t started);
+        hao_app_did_layout((uintptr_t)recv, layout_start);
+    }
+    msgsend_result_with(c, enc, r->narrow);
     hao_objc_enum_result(c, enum_result);
     if (fnret) msgsend_fnret(c);
     /* -methodForSelector: / +instanceMethodForSelector: hand out an IMP: its type now, from its method */

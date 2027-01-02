@@ -848,12 +848,30 @@ __attribute__((noinline)) static void swift_stack_args(hao_thread *t, uint64_t p
     if (n > 0) hao_thunk_native_stack_swift(t, off, n, mask);
 }
 
+static inline bool swift_register_plan(const hao_plan *p)
+{
+    return p && p->register_args && !p->kind && p->swiftfn && p->flags == HAO_PLAN_MASKED && !p->swiftcall;
+}
+
+/* register_guard checked the immutable plan at publication. Keep the
+ * actual target, call context and generic argument checks per invocation. */
+static inline bool direct_register_call(const hao_seg *seg, const hao_plan *p, uint64_t target)
+{
+    if (p->raw < HAO_RAW_SWIFT_WORD) return true;
+    const hao_cpu *c = &seg->t->cpu;
+    if (p->native != target || c->x[30] == HAO_RETURN_MAGIC || seg->async_target || seg->async_resume ||
+        __atomic_load_n(&hao_tsan_sync_end, __ATOMIC_RELAXED)) return false;
+    /* Text.init borrows x0, with metadata in x1 and conformance in x2.
+     * The result is concrete Text, with no inout or generic result. */
+    return p->raw != HAO_RAW_SWIFT_TEXT || (c->x[0] && hao_swift_string_borrow(c->x[1]));
+}
+
 static inline void native_call(hao_cpu *c, uint64_t pc, const hao_plan *p)
 {
     char kind = p ? p->kind : 0;
     /* Normal Swift register/result mapping, without a speculative copy
      * of 16 guest stack words. Conversions and retyped plans stay below. */
-    if (!kind && p && p->register_args && p->swiftfn && p->flags == HAO_PLAN_MASKED && !p->swiftcall) {
+    if (swift_register_plan(p)) {
         hao_native_invoke(pc, c, 0);
         return;
     }
@@ -902,7 +920,14 @@ static inline void native_call(hao_cpu *c, uint64_t pc, const hao_plan *p)
     void *lent = p && (p->flags & HAO_PLAN_VIEWSELF) ? hao_swift_viewself_call(c, p->native) : NULL;
     uint64_t self = c->x[20];
     if (lent) c->x[20] = (uint64_t)(uintptr_t)lent;
-    if (kind != HAO_KIND_SITEPACK || !native_call_stackpack(c, pc, p)) hao_native_invoke(pc, c, 16);
+    if (kind != HAO_KIND_SITEPACK || !native_call_stackpack(c, pc, p)) {
+        /* A verified generic constructor still runs the argument and
+         * result conversions above and below. Its metadata and witness
+         * arguments also fit in registers (swift_register_mask). */
+        bool generic_regs = p && p->register_args && !p->kind && p->swiftfn && !mapped &&
+                            p->flags == (HAO_PLAN_MASKED | HAO_PLAN_GENRESULT);
+        hao_native_invoke(pc, c, generic_regs ? 0 : 16);
+    }
     if (lent) { c->x[20] = self; free(lent); }
     if (mapped) hao_swiftcall_after(c, mapped, pc);
     if (genres_on) hao_swift_genres_result(c, &genres);
@@ -1031,7 +1056,7 @@ static inline __attribute__((always_inline)) void native_step_with(hao_seg *seg,
     t->native_target = pc;
     if ((t->swift_values && hao_swift_value_native(t,pc)) ||
         (pc >= __atomic_load_n(&hao_swift_witness_lo,__ATOMIC_ACQUIRE) && pc <= __atomic_load_n(&hao_swift_witness_hi,__ATOMIC_RELAXED) &&
-         hao_swift_witness_native(t,pc))) {
+         hao_swift_witness_native(t,pc,p))) {
         t->native_target = outer_target;
         return;
     }
@@ -1046,7 +1071,35 @@ static inline __attribute__((always_inline)) void native_step_with(hao_seg *seg,
     }
     /* guest function pointers and blocks passed to native code get thunks:
      * in the argument slots the plan names, or in all of them */
-    unsigned mask = hao_call_argmask(p, t);
+    bool witness;
+    unsigned mask = hao_call_arguments(p, t, &witness);
+    /* A root mutation precedes the expensive layout pass. Give an
+     * existing AppKit sizing snapshot a chance to refresh during it. */
+    if (p && p->register_args == HAO_REG_HOST_UPDATE && !t->sig_nest && !t->in_fault_handler && pthread_main_np()) {
+        extern void hao_app_will_layout(uintptr_t host);
+        hao_app_will_layout(c->x[20]);   /* swiftself of the verified setter */
+    }
+    /* Register-only SwiftUI builders still need swiftself, indirect and
+     * multi-register results, FP arguments and masked callbacks. The plan
+     * rules out stack arguments and async conversions. Keep tail resumes,
+     * diagnostics and retyped entries on the ordinary path. */
+    /* The eight required value witnesses take at most four GP arguments.
+     * The representation hooks ran above. Reuse the current call's table
+     * match without copying speculative stack words or saving the match. */
+    bool witness_regs = witness && p->native == pc && !p->kind && !p->swiftcall && p->src == HAO_BRS_NONE;
+    if ((swift_register_plan(p) || witness_regs) && !(mask >> 8) && !p->swift_enum &&
+        (p->src == HAO_BRS_NONE || p->src == HAO_BRS_SWIFTABI) && !t->swift_values &&
+        c->x[30] != HAO_RETURN_MAGIC && !seg->async_target && !seg->async_resume &&
+        !hao_bridge_counting && hao_verbose <= 2 && !hao_opt.metadata_count) {
+        if (mask) hao_thunk_native_args_mask(t, mask, true);
+        else hao_swift_objects_args(t);
+        if (__builtin_expect(hao_opt.stats && witness_regs, 0)) ++t->swift_witness_regs;
+        t->native_calls++;
+        hao_native_invoke(pc, c, 0);
+        t->native_target = outer_target;
+        c->pc = c->x[30];
+        return;
+    }
     bool swiftfn = mask && ((p && p->swiftfn) || native_swift_symbol(pc));
     seg->async_target = expected_async_resume(seg, p);
     if (mask) hao_thunk_native_args_mask(t, mask, swiftfn);
@@ -1096,7 +1149,7 @@ static inline __attribute__((always_inline)) void native_step_with(hao_seg *seg,
  * thread is outside guest code (IN_GUEST 0), as it is in run_loop.
  * Returns 0 when the call was made, 1 to leave.
  */
-/* A settled integer-only C entry with no ABI conversion: x0-x5 in, x0 out.
+/* A settled integer entry or a fixed SwiftUI register signature.
  * Keep masked block and Swift object preparation inside the same NATIVE
  * guard as the call: a release's deinit may run guest code.
  * hao_eh_guard_raw (bridge_x86_64.S) is that guard with the preparation and the call in it, without a
@@ -1104,6 +1157,7 @@ static inline __attribute__((always_inline)) void native_step_with(hao_seg *seg,
 static inline __attribute__((always_inline)) long raw_call(hao_seg *seg, unsigned mask)
 {
     _Static_assert(HAO_RAW_UNARY_BIT == 0x10000, "bridge_x86_64.S unary guard bit");
+    _Static_assert(HAO_RAW_VIEW_BIT == 0x40000, "bridge_x86_64.S view guard bit");
     hao_thread *t = seg->t;
     hao_cpu *c = &t->cpu;
     uint64_t outer_target = t->native_target;
@@ -1141,16 +1195,24 @@ static inline __attribute__((always_inline)) int native_from_code(hao_cpu *c, ui
     c->host_scratch[HAO_SCRATCH_IN_GUEST] = 0;
     if (x1) c->x[1] = x1;
     c->pc = target;
-    bool raw = plan && plan->raw && plan->cls == HAO_BR_EXACT && !plan->redirect &&
-               (!plan->swiftfn || (plan->raw == HAO_RAW_SWIFT_WORD && !plan->argmask &&
-                                   plan->flags == HAO_PLAN_MASKED && !plan->swiftcall && !plan->swift_enum)) &&
-               !t->swift_values && !__builtin_expect(hao_bridge_counting, 0) && hao_verbose <= 2 &&
-               !__builtin_expect(hao_opt.metadata_count, 0);
+    unsigned raw = plan ? plan->raw : 0;
     long landed;
-    if (raw) {
+    if (raw && !t->swift_values && !__builtin_expect(hao_bridge_counting, 0) && hao_verbose <= 2 &&
+        !__builtin_expect(hao_opt.metadata_count, 0) && direct_register_call(seg, plan, target)) {
         unsigned mask = plan->argmask;
-        if (!mask && plan->raw == HAO_RAW_UNARY) mask = HAO_RAW_UNARY_BIT;
+        if (!mask && (raw == HAO_RAW_UNARY || raw == HAO_RAW_UNIQUE)) mask = HAO_RAW_UNARY_BIT;
+        if (raw == HAO_RAW_SWIFT_WORD) {
+            mask = HAO_RAW_SWIFT_BIT;
+            if (__builtin_expect(hao_opt.stats, 0)) ++t->swift_word_calls;
+        } else if (raw == HAO_RAW_SWIFT_VIEW || raw == HAO_RAW_SWIFT_TEXT) {
+            mask |= HAO_RAW_VIEW_BIT;
+            if (__builtin_expect(hao_opt.stats, 0)) {
+                ++t->swift_view_calls;
+                if (raw == HAO_RAW_SWIFT_TEXT) ++t->swift_text_calls;
+            }
+        }
         landed = raw_call(seg, mask);
+        if (raw == HAO_RAW_UNIQUE && !landed) c->x[0] = hao_narrowret_extend(c->x[0], 'B');
     } else {
         seg->nc_hit = hit;   /* false: native_step runs the trap inside the same NATIVE guard */
         seg->nc_plan = plan;
@@ -1789,6 +1851,9 @@ __attribute__((noinline)) static bool leaf_callback(hao_cb_frame *f, bool projec
     uint64_t a[6], result = 0;
     for (int k = 0; k < 6; k++) a[k] = plain_arg(t, f->gpr[k]);
     if (projection) {
+        /* The short return scan covers only x0-x3. A registered Swift
+         * object also needs the full scan of x4-x7 and swiftself. */
+        if (hao_swift_objects_observed()) return false;
         result = plain_arg(t, f->swift[3]);
         if (!indirect_result(f, result) || !f->swift[1]) return false;
         a[0] = hao_swift_async_extend_result(f->target, a[0]);
@@ -1801,7 +1866,10 @@ __attribute__((noinline)) static bool leaf_callback(hao_cb_frame *f, bool projec
         f->gpr[k] = x[k];
         if (!projection) memcpy(f->xmm[k], &s->v[k], 16);
     }
-    if (projection) hao_swift_body_result(f->target, a, result);
+    if (projection) {
+        if (__builtin_expect(hao_opt.stats, 0)) ++t->swift_projections;
+        hao_swift_body_result(f->target, a, result);
+    }
     t->callbacks++;
     return true;
 }
@@ -1815,10 +1883,15 @@ uint64_t hao_callback(hao_cb_frame *f)
     f->sig = 0;
     /* The native caller's admitted ABI takes precedence over a callee-code
      * shortcut. A leaf can still require a different argument/result map. */
-    const hao_swift_reverse *contract = in <= HAO_CB_SWIFTCC ? hao_bridge_native_callback_reverse(f->ret) : NULL;
+    const hao_swift_reverse *contract = in <= HAO_CB_SWIFTCC || (in & 7) == HAO_CB_ARC_TAG
+        ? hao_bridge_native_callback_reverse(f->ret) : NULL;
     if (contract) {
         callback_swift(f, contract, NULL);
         return 0;
+    }
+    if ((in & 7) == HAO_CB_ARC_TAG) {
+        if (hao_arc_witness_call(f, in)) return 0;
+        in = 0;   /* the original VWT entry has the plain callback ABI */
     }
     /* A plain callback into a guest leaf function (leaf.c): run on the thread's scratch state, without the
      * callback's save, segment and run loop (leaf_callback, out of line: this frame repeats at every
@@ -5708,6 +5781,14 @@ out:
      * pointer live in a cached consumer. */
     if (a && img->binding) {
         hao_image *provider = hao_image_for_addr(a);
+        /* Use the actual main executable's bindings. AppKit and SwiftUI
+         * can be present transitively in processes without an editor. */
+        if (!provider && img == hao_main_image) {
+            if (!img->imports_text_view && !strcmp(name, "_OBJC_CLASS_$_NSTextView"))
+                img->imports_text_view = true;
+            if (!img->imports_hosting_view && !strcmp(name, "_$s7SwiftUI13NSHostingViewCMn"))
+                img->imports_hosting_view = true;
+        }
         if (provider && provider != img && !provider->init_state) {
             size_t i = 0;
             while (i < img->nflat_bind_images && img->flat_bind_images[i] != provider) i++;

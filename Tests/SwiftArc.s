@@ -15,3 +15,5 @@ arc_call _arc_retain, _swift_retain
 arc_call _arc_release, _swift_release
 arc_call _arc_bridge_retain, _swift_bridgeObjectRetain
 arc_call _arc_bridge_release, _swift_bridgeObjectRelease
+arc_call _array_copy, _swift_arrayInitWithCopy
+arc_call _array_destroy, _swift_arrayDestroy

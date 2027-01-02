@@ -112,8 +112,13 @@ enum {
 
 #define HAO_BR_SCAN_ALL 0xffffu       /* argmask: x0-x7 (bits 0-7), stack slots 0-7 (bits 8-15) */
 #define HAO_RAW_SWIFT_WORD 3          /* exact register-only swiftcc entry, single integer result */
+#define HAO_RAW_SWIFT_VIEW 4          /* fixed Swift registers, no swiftself, error or async */
+#define HAO_RAW_SWIFT_TEXT 5          /* conditional only: verify the borrowed String on every call */
+#define HAO_RAW_UNIQUE 6              /* Swift runtime C entry: one heap object, zero-extended Bool */
 #define HAO_RAW_UNARY 2               /* raw form for verified unary Swift ARC entries */
 #define HAO_RAW_UNARY_BIT 0x10000u    /* above the low 16 callback mask bits (hao_eh_guard_raw) */
+#define HAO_RAW_SWIFT_BIT 0x20000u    /* no code arguments, retain full Swift object preparation */
+#define HAO_RAW_VIEW_BIT 0x40000u     /* fixed Swift ABI with low argument mask bits */
 
 /* plan flags */
 #define HAO_PLAN_MASKED  0x01         /* argmask is authoritative (scan only the slots it names) */
@@ -130,6 +135,8 @@ enum {
 /* resmask (for W6: native function pointers and blocks the guest receives) */
 #define HAO_RES_CODE     0x01         /* the result may be a native function pointer */
 #define HAO_RES_BLOCK    0x02         /* the result may be a native block */
+
+enum { HAO_REG_SWIFT = 1, HAO_REG_HOST_UPDATE }; /* NSHostingView.rootView setter */
 
 /* A native Swift function's row of the call map (swiftcall.c, src/swiftcall_gen.inc). */
 typedef struct hao_swiftcall hao_swiftcall;
@@ -161,15 +168,16 @@ typedef struct hao_plan {
                                        * arguments x0-x7, HAO_SWIFT_ENUM_RESULT the result */
     uint8_t probes;                   /* HAO_PLAN_PROBE: calls that looked for an ObjC type */
     uint8_t raw;                      /* verified C memory, clock, lock, ARC or Swift runtime entry: integer arguments
-                                       * in x0-x5 and result in x0, object pointers only in x0/x1.
+                                       * in x0-x5 and result in x0, or HAO_RAW_SWIFT_VIEW (bridge_x86_64.S).
+                                       * HAO_RAW_SWIFT_TEXT is conditional and keeps its generic plan.
                                        * A nonzero argmask still requires the full masked block preparation;
                                        * translated code calls it directly
                                        * (runtime.c hao_native_from_code) */
     uint8_t swiftfn;                  /* 1: bound under a Swift mangled name (a guest function passed to it is a
                                        * Swift function value); kept by every later plan of the address */
-    uint8_t witness_slot;              /* ValueWitness.def slot 0..5, valid only with witness_descriptor */
+    uint8_t witness_slot;              /* ValueWitness.def slot 0..7, valid only with witness_descriptor */
     uint8_t witness_kind;              /* nominal struct (0) or enum (1) */
-    uint8_t register_args;             /* verified Swift entry with no stack arguments beyond x0-x7 */
+    uint8_t register_args;             /* verified register-only Swift entry, see HAO_REG_* */
     uint64_t witness_descriptor;      /* shared-cache type descriptor, never a borrowed metadata pointer */
     uint64_t sel;                     /* HAO_BRS_OBJCIMP: the selector the method was found by */
     uint64_t bsig;                    /* HAO_BRS_BLOCKSIG: the typing block's signature string when it lies in
@@ -180,13 +188,25 @@ typedef struct hao_plan {
 struct hao_thread;
 bool hao_bridge_witness_matches(const struct hao_thread *t, const hao_plan *p);
 
-static inline unsigned hao_call_argmask(const hao_plan *p, const struct hao_thread *t)
+/* The live table check is per call. A zero mask alone does not prove
+ * that a function uses the value witness calling convention. */
+static inline unsigned hao_call_arguments(const hao_plan *p, const struct hao_thread *t, bool *witness)
 {
+    *witness = false;
     if (!p) return HAO_BR_SCAN_ALL;
     if (p->flags & HAO_PLAN_MASKED) return p->argmask;
     if (p->witness_descriptor && p->cls == HAO_BR_UNKNOWN && !p->swiftfn &&
-        p->flags == (HAO_PLAN_DLADDR | HAO_PLAN_PROBE) && hao_bridge_witness_matches(t, p)) return 0;
+        p->flags == (HAO_PLAN_DLADDR | HAO_PLAN_PROBE) && hao_bridge_witness_matches(t, p)) {
+        *witness = true;
+        return 0;
+    }
     return HAO_BR_SCAN_ALL;
+}
+
+static inline unsigned hao_call_argmask(const hao_plan *p, const struct hao_thread *t)
+{
+    bool witness;
+    return hao_call_arguments(p, t, &witness);
 }
 
 /* The plan table: open addressing keyed by native address, grown by
@@ -390,7 +410,7 @@ int hao_cxx_bool_types(const char *name, size_t off[HAO_CXX_BOOL_MAX]);
 /* blocks.c: the argument scan. hao_thunk_native_args_mask scans the slots
  * mask names (HAO_BR_SCAN_ALL: hao_thunk_native_args); hao_args_code_slots
  * reports, changing nothing, which slots the full scan would act on. */
-void hao_thunk_raw_args(struct hao_thread *t, unsigned mask);   /* verified raw C entries only */
+void hao_thunk_raw_args(struct hao_thread *t, unsigned mask);   /* verified raw entries only */
 void hao_thunk_native_args_mask(struct hao_thread *t, unsigned mask, bool swiftcc);   /* swiftcc: a Swift callee */
 void hao_thunk_native_stack_swift(struct hao_thread *t, const uint16_t *off, int n, unsigned mask);   /* a Swift callee's stack words */
 unsigned hao_args_code_slots(struct hao_thread *t);

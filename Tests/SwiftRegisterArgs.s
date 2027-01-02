@@ -13,6 +13,21 @@
     mov x7, #1
 .endmacro
 
+// Swift.String.count takes the string in x0/x1. The direct Swift guard
+// must preserve the same registered-object scan as the general bridge,
+// even when objects appear only in x3 and x20.
+.globl _scan_swift_word
+_scan_swift_word:
+    stp x20, x30, [sp, #-16]!
+    mov x20, x4
+    mov x4, #0
+    mov x5, #0
+    mov x6, #0
+    mov x7, #0
+    bl "_$sSS5countSivg"
+    ldp x20, x30, [sp], #16
+    ret
+
 .globl _scan_mixed_args
 _scan_mixed_args:
     stp x20, x30, [sp, #-16]!

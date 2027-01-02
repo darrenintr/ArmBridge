@@ -274,14 +274,18 @@ __attribute__((always_inline)) static inline bool probe_word(uint64_t a, uint64_
     return true;
 }
 
-static bool read_words(const hao_thread *t, uint64_t a, uint64_t *w, unsigned n, int mode)
+static inline bool probe_words(uint64_t a, uint64_t *w, unsigned n, int mode)
 {
-    if (!hao_probe_safe(t)) return mach_read(a, w, n);
     const uint64_t *g = hao_vm_gen;
     uint64_t gen = read_generation(g);
     for (unsigned k = 0; k < n; k++)
         if (!probe_word(a + 8 * k, &w[k], gen, g != NULL, mode)) return false;
     return true;
+}
+
+static bool read_words(const hao_thread *t, uint64_t a, uint64_t *w, unsigned n, int mode)
+{
+    return hao_probe_safe(t) ? probe_words(a, w, n, mode) : mach_read(a, w, n);
 }
 
 /* The block scan usually rejects a candidate at its first word. heap_candidate checked alignment. */
@@ -293,21 +297,35 @@ static bool read_block_isa(const hao_thread *t, uint64_t a, uint64_t *isa)
     return probe_word(a, isa, read_generation(g), g != NULL, RW_SCAN);
 }
 
-/* Shared word scans use the same signal guards and unreadable-page cache.
- * An unaligned single word is allowed only wholly within one page. */
+/* Keep the scratch copy for a multi-word read off the common metadata
+ * path. Never publish a partial value if a later word fails. */
+static __attribute__((noinline)) bool read_exact_span(uint64_t a, void *out, size_t n, unsigned nw)
+{
+    uint64_t words[64];
+    uint64_t a0 = a & ~7ull;
+    if (!probe_words(a0, words, nw, RW_EXACT)) return false;
+    memcpy(out, (const char *)words + (a - a0), n);
+    return true;
+}
+
 bool hao_read_guarded(uint64_t a, void *out, size_t n)
 {
     if (!n || a < 4096 || a > UINT64_MAX - n) return false;
     const hao_thread *t = hao_current_peek();
-    uint64_t a0 = a & ~7ull, nw = (a + n - a0 + 7) / 8, w[64];
-    if (t && nw <= 64 && hao_probe_safe(t)) {
-        if (!read_words(t, a0, w, (unsigned)nw, RW_EXACT)) return false;
-        memcpy(out, (const char *)w + (a - a0), n);
+    uint64_t offset = a & 7;
+    if (t && n <= 64 * 8 - offset && hao_probe_safe(t)) {
+        if (offset + n > 8) return read_exact_span(a, out, n, (unsigned)((offset + n + 7) / 8));
+        uint64_t word;
+        if (!probe_words(a - offset, &word, 1, RW_EXACT)) return false;
+        if (n == 8) memcpy(out, &word, 8);
+        else memcpy(out, (const char *)&word + offset, n);
         return true;
     }
     mach_vm_size_t got = 0;
     return mach_vm_read_overwrite(mach_task_self(), a, n, (mach_vm_address_t)(uintptr_t)out, &got) == KERN_SUCCESS && got == n;
 }
+/* Shared word scans use the same signal guards and unreadable-page cache.
+ * An unaligned single word is allowed only wholly within one page. */
 bool hao_probe_read_words(const hao_thread *t, uint64_t a, uint64_t *w, unsigned n)
 {
     bool single_page_word = n == 1 && (a & 4095) <= 4096 - 8;
@@ -421,11 +439,14 @@ static inline void prepare_register(hao_thread *t, int k, bool swiftcc, bool on)
     else if (on) prepare_arg_in(t, a, image);
 }
 
-/* Only the raw guard calls this. make_plan verifies the C runtime entry
+/* Only the raw guard calls this. make_plan verifies the runtime entry
  * and signature. ARC operands still need block and closure preparation. */
 void hao_thunk_raw_args(hao_thread *t, unsigned mask)
 {
-    if (mask == 1) {   /* unary ARC */
+    if (mask == HAO_RAW_SWIFT_BIT) {
+        /* A String after an index or distance can occupy x2/x3. */
+        hao_swift_objects_args(t);
+    } else if (mask == 1) {   /* unary ARC */
         hao_swift_object_raw_arg(t);
         prepare_register(t, 0, false, enabled());
     } else if (mask == 2) {   /* objc_storeStrong, objc_storeWeak, objc_initWeak */
@@ -568,6 +589,18 @@ void hao_thunk_native_blocks_gprs(hao_thread *t, unsigned gprs)
     if (!enabled()) return;
     if (!gprs || gprs > 8) gprs = 8;
     for (unsigned k = 0; k < gprs; k++) prepare_arg(t, t->cpu.x[k]);
+}
+
+/* A cached ordinary message has already resolved self's actual class
+ * and the native selector. A block can itself receive a message (notably
+ * copy), but _cmd cannot be a block. Keep scanning all explicit arguments,
+ * including untyped contexts and stack byrefs, just as on the first send. */
+void hao_thunk_objc_blocks(hao_thread *t, unsigned gprs, uint64_t receiver_class)
+{
+    hao_swift_objects_args(t);
+    if (!enabled()) return;
+    if (is_block_isa(receiver_class)) prepare_arg(t, t->cpu.x[0]);
+    for (unsigned k = 2; k < gprs; k++) prepare_arg(t, t->cpu.x[k]);
 }
 
 void hao_thunk_native_blocks(hao_thread *t)

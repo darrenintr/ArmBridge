@@ -239,7 +239,7 @@ static uint64_t find_fde(hao_image *im, uint64_t pc)
     return 0;
 }
 
-static bool glookup(uint64_t pc, ginfo *gi)
+static bool lookup_frame(uint64_t pc, ginfo *gi, bool plain)
 {
     memset(gi, 0, sizeof *gi);
     hao_image *im = hao_image_for_code(pc);
@@ -250,17 +250,23 @@ static bool glookup(uint64_t pc, ginfo *gi)
     const uint8_t *b = (const uint8_t *)(uintptr_t)ui;
     const struct unwind_info_section_header *h = (const void *)b;
     if (ui && usz >= sizeof *h && h->version == UNWIND_SECTION_VERSION && h->indexCount >= 2) {
+        if (h->indexSectionOffset > usz || h->indexCount >
+            (usz - h->indexSectionOffset) / sizeof(struct unwind_info_section_header_index_entry)) return false;
         uint32_t off = (uint32_t)(pc - im->base);
         const struct unwind_info_section_header_index_entry *ix = (const void *)(b + h->indexSectionOffset);
         uint32_t lo = 0, hi = h->indexCount - 1;     /* last entry is the end sentinel */
         if (off < ix[0].functionOffset || off >= ix[hi].functionOffset) goto dwarf;
         while (hi - lo > 1) { uint32_t m = (lo + hi) / 2; if (ix[m].functionOffset <= off) lo = m; else hi = m; }
         if (!ix[lo].secondLevelPagesSectionOffset) goto dwarf;
+        if (ix[lo].secondLevelPagesSectionOffset > usz - sizeof(uint32_t)) return false;
+        size_t left = usz - ix[lo].secondLevelPagesSectionOffset;
         const uint8_t *pg = b + ix[lo].secondLevelPagesSectionOffset;
         uint32_t kind, fstart, enc;
         memcpy(&kind, pg, 4);
         if (kind == UNWIND_SECOND_LEVEL_REGULAR) {
             const struct unwind_info_regular_second_level_page_header *ph = (const void *)pg;
+            if (left < sizeof *ph || ph->entryPageOffset > left || ph->entryCount >
+                (left - ph->entryPageOffset) / sizeof(struct unwind_info_regular_second_level_entry)) return false;
             const struct unwind_info_regular_second_level_entry *e = (const void *)(pg + ph->entryPageOffset);
             if (!ph->entryCount || e[0].functionOffset > off) goto dwarf;
             uint32_t a = 0, z = ph->entryCount;
@@ -269,6 +275,11 @@ static bool glookup(uint64_t pc, ginfo *gi)
             enc = e[a].encoding;
         } else if (kind == UNWIND_SECOND_LEVEL_COMPRESSED) {
             const struct unwind_info_compressed_second_level_page_header *ph = (const void *)pg;
+            if (left < sizeof *ph || ph->entryPageOffset > left ||
+                ph->entryCount > (left - ph->entryPageOffset) / 4 ||
+                ph->encodingsPageOffset > left || ph->encodingsCount > (left - ph->encodingsPageOffset) / 4 ||
+                h->commonEncodingsArraySectionOffset > usz ||
+                h->commonEncodingsArrayCount > (usz - h->commonEncodingsArraySectionOffset) / 4) return false;
             const uint32_t *e = (const void *)(pg + ph->entryPageOffset);
             uint32_t base = ix[lo].functionOffset;
             if (!ph->entryCount || base + UNWIND_INFO_COMPRESSED_ENTRY_FUNC_OFFSET(e[0]) > off) goto dwarf;
@@ -282,6 +293,11 @@ static bool glookup(uint64_t pc, ginfo *gi)
             else if (ei - h->commonEncodingsArrayCount < ph->encodingsCount) enc = local[ei - h->commonEncodingsArrayCount];
             else return false;
         } else goto dwarf;
+        /* Swift emits an explicit zero compact encoding for some simple
+         * witnesses. Distinguish this interval from a missing/unknown entry.
+         * Never parse DWARF, personality or LSDA data during image setup. */
+        if (plain) return !enc || ((enc & UNWIND_ARM64_MODE_MASK) == UNWIND_ARM64_MODE_FRAME &&
+                                  !(enc & (UNWIND_PERSONALITY_MASK | UNWIND_HAS_LSDA)));
         if (!enc) return false;          /* no unwind info for this function */
         gi->func_start = im->base + fstart;
         gi->enc = enc;
@@ -306,6 +322,7 @@ static bool glookup(uint64_t pc, ginfo *gi)
         }
     } else {
 dwarf:
+        if (plain) return false;
         if (!eh || !(gi->fde = find_fde(im, pc))) return false;
         gi->enc = UNWIND_ARM64_MODE_DWARF;
     }
@@ -315,6 +332,16 @@ dwarf:
     gi->lsda = fd.lsda;
     gi->personality = fd.cie.personality;
     return true;
+}
+
+static bool glookup(uint64_t pc, ginfo *gi) { return lookup_frame(pc, gi, false); }
+
+/* A native implementation of a short ARC witness may only elide a guest
+ * call frame with no handler or cleanup. Unknown unwind data fails closed. */
+bool hao_unwind_plain_call(uint64_t pc)
+{
+    ginfo gi;
+    return lookup_frame(pc, &gi, true);
 }
 
 /* DWARF CFA program for arm64: registers 0-30 x, 31 sp, 64-95 v */

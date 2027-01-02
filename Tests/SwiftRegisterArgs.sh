@@ -20,10 +20,11 @@ if ! HAO_NO_AOT=1 /usr/bin/perl -e 'alarm 30; exec @ARGV or die $!' \
     tail -40 "$scratch/out" >&2
     exit 1
 fi
-# Each of the 12 objects per iteration gets an entry on initialization and
+# Each of the 14 objects per iteration gets an entry on initialization and
 # again on mutation. The closures can also run in guest code, so require the
 # preparations as well as the closure results.
-if ! grep -E '^hao-swift-objects: observed=[0-9]+ prepared=2400 .* dropped=0$' "$scratch/out" ||
+if ! grep -E '^hao-swift-objects: observed=[0-9]+ prepared=2800 .* dropped=0$' "$scratch/out" ||
+   ! grep -E '^hao-swift-fast: .* word_calls=[1-9][0-9]*$' "$scratch/out" ||
    ! grep -Fx 'PASS: Swift closure object arguments in x0-x7 and x20 across scalar words and mutation' "$scratch/out"; then
     tail -40 "$scratch/out" >&2
     exit 1
