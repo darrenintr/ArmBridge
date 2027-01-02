@@ -17,7 +17,7 @@
                                        options:@{NSPasteboardURLReadingFileURLsOnlyKey:@YES}];
     NSURL *source = urls.firstObject;
     if (urls.count != 1 || ![@[@"app", @"dmg", @"zip", @"ipa"] containsObject:source.pathExtension.lowercaseString]) {
-        if (error) *error = @"請在 Finder 選擇一個 macOS App、DMG、ZIP 或本機開發版 IPA。";
+        if (error) *error = @"請在 Finder 選擇一個 macOS App、DMG、ZIP 或 IPA。";
         return;
     }
     NSURL *tool = [NSURL fileURLWithPath:[NSHomeDirectory()
@@ -25,6 +25,13 @@
     NSTask *task = [NSTask new];
     task.executableURL = tool;
     task.arguments = @[@"open", source.path];
+    if ([source.pathExtension.lowercaseString isEqual:@"ipa"]) {
+        NSString *opener = [NSHomeDirectory() stringByAppendingPathComponent:@"Applications/ArmBridge.app"];
+        if ([[NSBundle bundleWithPath:opener].bundleIdentifier isEqual:@"dev.local.ArmBridge.IPAOpener"]) {
+            task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/open"];
+            task.arguments = @[@"-a", opener, source.path];
+        }
+    }
     task.environment = guestEnvironment();
     task.standardInput = NSFileHandle.fileHandleWithNullDevice;
     task.standardOutput = NSFileHandle.fileHandleWithNullDevice;

@@ -58,4 +58,5 @@ cp Sources/FinderService.plist "$service/Contents/Info.plist"
 clang "${flags[@]}" -framework AppKit Sources/FinderService.m -o "$service/Contents/MacOS/ArmBridgeService"
 codesign --force --sign - --timestamp=none "$service"
 codesign --verify --strict --deep "$service"
+./Tools/build-ipa-opener.sh
 echo "Ready: $PWD/build/bin/armbridge"

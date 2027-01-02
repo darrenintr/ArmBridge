@@ -13,6 +13,10 @@ Tests/Inspect.sh
 Tests/Integration.sh
 Tests/Brew.sh
 Tests/ZIP.sh
+mkdir "$scratch/ipa-open"
+clang -arch x86_64 -O2 -fobjc-arc -Wall -Wextra -Werror -Wno-unused-function -ISources \
+    -framework Foundation -framework Security Tests/IPAOpener.m -o "$scratch/ipa-opener-test"
+"$scratch/ipa-opener-test" "$scratch/ipa-open" "$PWD/build/bin/armbridge"
 /usr/bin/python3 -I Tests/IPA.py
 Tests/Route.sh
 Tests/DockIcon.sh
